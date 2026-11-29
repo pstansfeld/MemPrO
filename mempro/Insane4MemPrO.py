@@ -2755,6 +2755,48 @@ def near_protein(prot_tree,prot_coords,poser,si,tails,fudge_radius):
 	return prot_coords[prot_tree.query_ball_point(poser,reach)]
 	
 #This is a function for sorting atoms for a neater topology file
+#Lipoteichoic acid anchor sugar beads (Glc2), and the distance (nm) other lipids are kept from them
+LTA_ANCHOR = ("S1A","S1B","S1C","S1V","S2A","S2B","S2C","S2V")
+LTA_CLEAR = 0.35
+
+#Removes the lipids built from membrane.atoms[start:] that have a bead within LTA_CLEAR of an LTA anchor sugar bead
+#(periodic in x and y), and lowers their counts in molecules
+def remove_lta_clashes(start,molecules,pbcx,pbcy):
+	atoms = membrane.atoms[start:]
+	is_lta = [a[1] in lipidsa and lipidsa[a[1]][0].startswith("type_LT") for a in atoms]
+	anchor = [i for i,a in enumerate(atoms) if is_lta[i] and a[0] in LTA_ANCHOR]
+	if not anchor:
+		return 0
+	box = np.array([pbcx,pbcy])
+	xyz = np.array(membrane.coord[start:],dtype=float)
+	xy = fp_wrap(xyz[:,:2],box)
+	pts = np.column_stack([xy,xyz[:,2]-xyz[:,2].min()])
+	tree = cKDTree(pts,boxsize=np.array([pbcx,pbcy,pts[:,2].max()+10*LTA_CLEAR]))
+	clash = set()
+	for i in anchor:
+		for j in tree.query_ball_point(pts[i],LTA_CLEAR):
+			if not is_lta[j]:
+				clash.add(atoms[j][2])
+	if not clash:
+		return 0
+	keep = [i for i,a in enumerate(atoms) if a[2] not in clash]
+	removed = {}
+	for a in atoms:
+		if a[2] in clash:
+			removed[a[2]] = a[1]
+	membrane.atoms[start:] = [atoms[i] for i in keep]
+	membrane.coord[start:] = [membrane.coord[start+i] for i in keep]
+	for name in removed.values():
+		for k in range(len(molecules)-1,-1,-1):
+			if molecules[k][0] == name and molecules[k][1] > 0:
+				molecules[k] = (name,molecules[k][1]-1)
+				break
+	counts = {}
+	for name in removed.values():
+		counts[name] = counts.get(name,0)+1
+	print("; Removed %d lipids within %.2f nm of an LTA anchor sugar (%s)"%(len(removed),LTA_CLEAR,", ".join("%s %d"%kv for kv in sorted(counts.items()))),file=sys.stderr)
+	return len(removed)
+
 def reorder_atoms(atoms,coords):
 	lip_names = []
 	lip_split = []
@@ -5027,6 +5069,7 @@ if lipL:
 			
 			
 			print("Building membrane(s)...")
+			mem_start = len(membrane.atoms)
 			# Build the membrane
 			for leaflet,leaf_lip in [leaf_up,leaf_lo]:
 				for lipid, pos_dir in leaf_lip:
@@ -5081,6 +5124,11 @@ if lipL:
 						
 						membrane.atoms.append((at[i],lipid,resi,0,0,0))
 						atid += 1
+
+			#The anchor sugars of lipoteichoic acid (LT05-LT20) reach about 0.9 nm sideways at head group height, onto
+			#the head groups of neighbouring lipids, which a back-mapping then builds through the sugar rings.
+			#Remove each lipid with a bead within LTA_CLEAR of an anchor sugar bead.
+			remove_lta_clashes(mem_start,molecules,pbcx,pbcy)
 					 
 
 
