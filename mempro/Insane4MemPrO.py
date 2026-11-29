@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 
-import sys,math,random,os,re
+import sys,math,random,os,re,shutil
 import numpy as np
 import matplotlib.pyplot as plt
 import scipy as sp
@@ -2759,6 +2759,57 @@ def near_protein(prot_tree,prot_coords,poser,si,tails,fudge_radius):
 LTA_ANCHOR = ("S1A","S1B","S1C","S1V","S2A","S2B","S2C","S2V")
 LTA_CLEAR = 0.35
 
+#Lipoteichoic acids are built with the same head-group shape, so two whose sites are 1-3 nm apart can put beads on
+#top of each other at the same height, which CG minimisation cannot always pull apart. Each LTA is checked against
+#the LTAs already placed (periodic in x and y) and, if a bead comes within LTA_LTA_CLEAR, turned about the membrane
+#normal through its site in LTA_TURNS steps until it is clear. One that is clear at no angle is left out.
+LTA_LTA_CLEAR = 0.2
+LTA_TURNS = 24
+
+class LTAOverlaps:
+	def __init__(self,build,pbcx,pbcy):
+		self.build = build
+		self.box = np.array([pbcx,pbcy])
+		self.placed = np.zeros((0,3))
+		self.turned = 0
+		self.dropped = {}
+
+	def clearance(self,poses):
+		if len(self.placed) == 0:
+			return np.inf
+		box = np.array([self.box[0],self.box[1],1e6])
+		shift = np.array([0,0,5e5])
+		tree = cKDTree(np.column_stack([fp_wrap(self.placed[:,:2],self.box),self.placed[:,2]])+shift,boxsize=box)
+		p = np.array(poses,dtype=float)
+		return tree.query(np.column_stack([fp_wrap(p[:,:2],self.box),p[:,2]])+shift)[0].min()
+
+	def place(self,lipid,pos_dir,leaflet,rangle,at,poses):
+		if self.clearance(poses) < LTA_LTA_CLEAR:
+			for k in range(1,LTA_TURNS):
+				at,poses = self.build(lipid,pos_dir,leaflet,rangle+2*math.pi*k/LTA_TURNS)
+				if self.clearance(poses) >= LTA_LTA_CLEAR:
+					self.turned += 1
+					break
+			else:
+				self.dropped[lipid] = self.dropped.get(lipid,0)+1
+				return None,None
+		self.placed = np.vstack([self.placed,np.array(poses,dtype=float)])
+		return at,poses
+
+	def report(self,molecules):
+		for name,n in self.dropped.items():
+			for k in range(len(molecules)-1,-1,-1):
+				if molecules[k][0] == name and molecules[k][1] > 0:
+					take = min(n,molecules[k][1])
+					molecules[k] = (name,molecules[k][1]-take)
+					n -= take
+					if n == 0:
+						break
+		if self.turned or self.dropped:
+			dropped = sum(self.dropped.values())
+			print("; Turned %d LTA to keep its beads %.2f nm from other LTA; left out %d that no turn cleared%s"%(self.turned,LTA_LTA_CLEAR,dropped,
+				" ("+", ".join("%s %d"%kv for kv in sorted(self.dropped.items()))+")" if dropped else ""),file=sys.stderr)
+
 #Removes the lipids built from membrane.atoms[start:] that have a bead within LTA_CLEAR of an LTA anchor sugar bead
 #(periodic in x and y), and lowers their counts in molecules
 def remove_lta_clashes(start,molecules,pbcx,pbcy):
@@ -3793,6 +3844,32 @@ def read_top_charges(fn):
 		beads += list(zip(mols[l[0]]["resnames"], mols[l[0]]["charges"]))*int(l[1])
 	return beads
 
+
+#Topology files for the lipoteichoic acids (LT05-LT20) in a system, for #include lines next to the topology top_path:
+#a -lipid_itp file that defines the molecule, otherwise a file of that name already next to the topology (to use your
+#own), otherwise the copy shipped with Insane4MemPrO (mempro/LTA_Components), copied next to the topology
+def lta_topologies(names,top_path):
+	top_dir = os.path.dirname(os.path.abspath(top_path))
+	given = {}
+	for fn in lipid_itps:
+		for name in read_lipid_itp(fn):
+			given[name] = fn
+	includes = []
+	for name in names:
+		if not (name in lipidsa and lipidsa[name][0].startswith("type_LT")):
+			continue
+		src = given.get(name,os.path.join(os.path.dirname(os.path.abspath(__file__)),"LTA_Components",name+"_martini3.itp"))
+		dst = os.path.join(top_dir,os.path.basename(src))
+		if not os.path.exists(dst):
+			if not os.path.exists(src):
+				print("WARNING: No topology found for "+name+"; add its #include to "+top_path+" by hand",file=sys.stderr)
+				continue
+			shutil.copy(src,dst)
+		elif name in given and not os.path.samefile(src,dst):
+			print("WARNING: "+dst+" already exists and is included for "+name+" instead of "+src,file=sys.stderr)
+		if os.path.basename(src) not in includes:
+			includes.append(os.path.basename(src))
+	return includes
 
 # The Martini 3 lipidome, for lipids without a built-in template
 lipidome_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lipidome_m3.dat")
@@ -5070,54 +5147,63 @@ if lipL:
 			
 			print("Building membrane(s)...")
 			mem_start = len(membrane.atoms)
+			#Bead coordinates of one lipid at site pos_dir, turned by rangle about the membrane normal
+			def build_lipid(lipid,pos_dir,leaflet,rangle):
+				pos = pos_dir[:3]
+				path = np.array(pos_dir[-1])-pos
+				rcos	 = math.cos(rangle)
+				rsin	 = math.sin(rangle)
+				# Fetch the atom list with x,y,z coordinates
+				atoms	= list(zip(lipidsa[lipid][1].split(),lipidsx[lipidsa[lipid][0]],lipidsy[lipidsa[lipid][0]],lipidsz[lipidsa[lipid][0]]))
+				# Only keep atoms appropriate for the lipid
+				at,ax,ay,az = list(zip(*[i for i in atoms if i[0] != "-"]))
+				# The z-coordinates are spaced at 0.3 nm,
+				# starting with the first bead at 0.15 nm
+				#+leaflet*(0.5+(i-min(az)))*options["-bd"].value
+
+				xx	   = list(zip( ax,ay ))
+				# KLA x/y are stored in 0.25 nm units and require a reduced lateral footprint
+				# to pack at the declared 1.67 nm^2 area per lipid (z retains 0.3 nm units).
+				lateral_scale = 0.5 if lipidsa[lipid][0] == "LPS" else 1.0
+				lipid_kick = 0.0 if lipidsa[lipid][0] == "LPS" else kick
+				nx	   = [rcos*(lateral_scale*i)-rsin*(lateral_scale*j)+pos[0]+random.random()*lipid_kick for i,j in xx]
+				ny	   = [rsin*(lateral_scale*i)+rcos*(lateral_scale*j)+pos[1]+random.random()*lipid_kick for i,j in xx]
+
+				az	   = np.array([ leaflet*-2+pos[2]+leaflet*(0.5+(i-min(az)))*options["-bd"].value for i in az ])
+				if leaflet == 1:
+					vgrid = tailsUs[gi]
+				else:
+					vgrid = tailsLs[gi]
+				new_poses = []
+				for ai in range(az.shape[0]):
+					vi = 0
+					indv = -leaflet*((az[ai]-pos[2])/vgrid[-1])*len(vgrid)
+					indv_f = np.floor(indv)
+					indv_c = np.ceil(indv)
+					indv_p = indv_c-indv
+					pf = path[int(indv_f)]
+					pc = path[int(indv_c)]
+					new_pos = pf*indv_p+pc*(1-indv_p)+np.array([nx[ai],ny[ai],pos[2]])
+					new_poses.append(new_pos)
+
+
+				return at,new_poses
+
+			lta_overlaps = LTAOverlaps(build_lipid,pbcx,pbcy)
 			# Build the membrane
 			for leaflet,leaf_lip in [leaf_up,leaf_lo]:
 				for lipid, pos_dir in leaf_lip:
-					pos = pos_dir[:3]
-					dirs = pos_dir[3:6]
-					path = np.array(pos_dir[-1])-pos
-					#print(path[0])
-					#print(pos)
 					# Increase the residue number by one
 					resi += 1
 					# Set the random rotation for this lipid
 					rangle   = 2*random.random()*math.pi
-					rcos	 = math.cos(rangle)
-					rsin	 = math.sin(rangle)
-					# Fetch the atom list with x,y,z coordinates
-					atoms	= list(zip(lipidsa[lipid][1].split(),lipidsx[lipidsa[lipid][0]],lipidsy[lipidsa[lipid][0]],lipidsz[lipidsa[lipid][0]]))
-					# Only keep atoms appropriate for the lipid
-					at,ax,ay,az = list(zip(*[i for i in atoms if i[0] != "-"]))
-					# The z-coordinates are spaced at 0.3 nm,
-					# starting with the first bead at 0.15 nm
-					#+leaflet*(0.5+(i-min(az)))*options["-bd"].value
-					
-					xx	   = list(zip( ax,ay ))
-					# KLA x/y are stored in 0.25 nm units and require a reduced lateral footprint
-					# to pack at the declared 1.67 nm^2 area per lipid (z retains 0.3 nm units).
-					lateral_scale = 0.5 if lipidsa[lipid][0] == "LPS" else 1.0
-					lipid_kick = 0.0 if lipidsa[lipid][0] == "LPS" else kick
-					nx	   = [rcos*(lateral_scale*i)-rsin*(lateral_scale*j)+pos[0]+random.random()*lipid_kick for i,j in xx]
-					ny	   = [rsin*(lateral_scale*i)+rcos*(lateral_scale*j)+pos[1]+random.random()*lipid_kick for i,j in xx]
+					at,new_poses = build_lipid(lipid,pos_dir,leaflet,rangle)
+					if lipidsa[lipid][0].startswith("type_LT"):
+						at,new_poses = lta_overlaps.place(lipid,pos_dir,leaflet,rangle,at,new_poses)
+						if at is None:
+							resi -= 1
+							continue
 
-					az	   = np.array([ leaflet*-2+pos[2]+leaflet*(0.5+(i-min(az)))*options["-bd"].value for i in az ])
-					if leaflet == 1:
-						vgrid = tailsUs[gi]
-					else:
-						vgrid = tailsLs[gi]
-					new_poses = []
-					for ai in range(az.shape[0]):
-						vi = 0
-						indv = -leaflet*((az[ai]-pos[2])/vgrid[-1])*len(vgrid)
-						indv_f = np.floor(indv)
-						indv_c = np.ceil(indv)
-						indv_p = indv_c-indv
-						pf = path[int(indv_f)]
-						pc = path[int(indv_c)]
-						new_pos = pf*indv_p+pc*(1-indv_p)+np.array([nx[ai],ny[ai],pos[2]])
-						new_poses.append(new_pos)
-						
-						
 					for i in range(len(at)):
 						atom  = "%5d%-5s%5s%5d"%(resi,lipid,at[i],atid)
 						membrane.coord.append((new_poses[i][0],new_poses[i][1],new_poses[i][2]))			   
@@ -5128,6 +5214,7 @@ if lipL:
 			#The anchor sugars of lipoteichoic acid (LT05-LT20) reach about 0.9 nm sideways at head group height, onto
 			#the head groups of neighbouring lipids, which a back-mapping then builds through the sugar rings.
 			#Remove each lipid with a bead within LTA_CLEAR of an anchor sugar bead.
+			lta_overlaps.report(molecules)
 			remove_lta_clashes(mem_start,molecules,pbcx,pbcy)
 					 
 
@@ -5727,6 +5814,8 @@ if options["-p"].value:
 		print('#include "martini_v3.0.0_ions_v1.itp"',file=top)
 		print('#include "martini_v3.0.0_solvents_v1.itp"',file=top)
 		print('#include "martini_v3.0.0_phospholipids_v1.itp"',file=top)
+		for inc in lta_topologies([m[0] for m in new_molecules if m[1] > 0],options["-p"].value):
+			print('#include "%s"'%inc,file=top)
 		if(PGL):
 			print('#include "PGL.itp"',file=top)
 
