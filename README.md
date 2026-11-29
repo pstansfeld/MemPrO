@@ -260,6 +260,20 @@ MemPrO comes with Insane4MemPrO, a CG system builder based on [Insane](https://g
 
 Lipid names follow the [Martini 3 lipidome](https://github.com/Martini-Force-Field-Initiative/M3-Lipid-Parameters) (Pedersen et al. 2025, ACS Cent. Sci.): all its bilayer lipids can be built, bead for bead as in its `.itp` files, including ether (`XXEC`, `XXEE`, ...) and plasmalogen (`XXLC`, `XXLE`, ...) phospholipids, sphingomyelins, ceramides, phosphoinositides, cardiolipins (`TOCL`, `TMCL`), BMP (`DO2B`, `DO3B`), `DODG`, `DOTAP` and cholesterol (`CHOL`, or `CHL1`). Use the lipidome `.itp` files for the topology. Their definitions are in `lipidome_m3.dat`. Note that in the lipidome `DLPC`, `DLPE` are 18:2 (12:0 is `DUPC`, `DUPE`); the Martini 3.0 definitions are kept as `DLPC.o`, `DLPE.o` and `DAPC.o`. Insane4MemPrO also has bacterial lipids (LPS, cardiolipins, glycolipids, hopanoids, quinones) and peptidoglycan from other Martini 3 parameter sets.
 
+**Lipoteichoic acid (LTA).** `LT05`, `LT10`, `LT15` and `LT20` are *B. subtilis* type I LTA: a Glc2-DAG anchor and 5, 10, 15 or 20 glycerol-phosphate units, with D-Ala on the odd units and GlcNAc on the even units (net charges −2, −5, −7, −10). Use them like any other lipid, in any proportion, e.g. `-u POPG:9 -u LT20:1`. Their Martini 3 topologies are in `mempro/LTA_Components/` (the beads include virtual sites, as in the `.itp` files). LT20 reaches about 17 nm above the membrane, so set `-z` to 30 nm or more. The bonded terms are provisional: the systems minimise and run at a 5 fs time step, but not at 10 fs, so refit them against atomistic MD before production use. Atomistic CHARMM36 fragments for back-mapping are in [cg2at-lite](https://github.com/pstansfeld/cg2at-lite).
+
+```
+insane4mempro -u POPG:9 -u LT20:1 -l POPE -x 10 -y 10 -z 30 -sol W -negi_c0 CL -posi_c0 NA -o CG.gro -p topol.top
+```
+
+For a source-backed *B. subtilis* membrane, Op den Kamp et al. identified phosphatidylglycerol (PG), phosphatidylethanolamine (PE), cardiolipin and lysyl-PG and reported pH-dependent changes; acidic growth increased lysyl-PG and decreased PG ([J. Bacteriol. 99, 298–303 (1969)](https://doi.org/10.1128/jb.99.1.298-303.1969)). No numeric recipe is imposed here: provide your selected relative weights with the repeatable `-l`/`-u` options. For example, replace the weight tokens below with values from the growth condition you intend to model:
+
+```
+insane4mempro -u POPG:PG_WEIGHT -u POPE:PE_WEIGHT -u TOCL:CL_WEIGHT -u LT20:LTA_WEIGHT -l POPG:PG_WEIGHT -l POPE:PE_WEIGHT -l TOCL:CL_WEIGHT -x 10 -y 10 -z 30 -sol W -negi_c0 CL -posi_c0 NA -o system.gro -p topol.top
+```
+
+The bundled builder has a KPG coordinate template but no KPG molecule topology; a lysyl-PG mixture therefore needs a compatible Martini topology supplied by the user. Standard Martini lipid analogues also do not reproduce the branched-chain fatty-acid profile of *B. subtilis*. Bishop et al.'s distinct stationary-phase profile ([1967 study](https://doi.org/10.1111/j.1432-1033.1967.tb00158.x)) should not be treated as the default neutral-pH recipe.
+
 **-lipid_itp** — (Optional, repeatable) A lipid topology (`.itp`). Lipids in it with an `;@INSANE alhead=... allink=... altail=...` line (as in the lipidome files and those made by its lipid generator) are built from that line, and the charges of all its molecules are used to neutralise the system. A warning is printed if a lipid in use has different bead names in the `.itp` than in Insane4MemPrO's template.
 
 **-alname**, **-alhead**, **-allink**, **-altail** — (Optional, repeatable) Define a lipid from head, linker and tail strings, as in the lipidome lipid generator. Heads: `C` (NC3), `E` (NH3), `G` (GL0), `S` (CNO), `P`/`O` (PO4), `COH`, `PS1`, `PS2`, and inositols `PI`, `P1`-`P7`. Linkers: `G` (GLn), `E` (ETn, ether), `L` (PLn, plasmalogen), `A1 A2` (OH1 AM2, sphingosine). Tails: one string of bead letters per linker (e.g. `CDCC`), where `c`, `t` and `F` give beads named C, T and D.
