@@ -107,7 +107,8 @@ class TestLTABuild(unittest.TestCase):
         others = np.array([x for (resid, resname), beads in self.mols.items() if resname in ("POPE", "POPG") for _, x in beads])
         d = sugars[:, None, :] - others[None, :, :]
         d[..., :2] -= self.box[:2] * np.round(d[..., :2] / self.box[:2])
-        self.assertGreaterEqual(np.linalg.norm(d, axis=2).min(), 0.35)
+        # Insane4MemPrO checks 0.35 nm before writing; the .gro keeps 0.001 nm per coordinate
+        self.assertGreaterEqual(np.linalg.norm(d, axis=2).min(), 0.35 - 0.002)
 
     def test_topology_includes_lta(self):
         # Each LTA in the system is included after the Martini files, from a copy next to the topology
