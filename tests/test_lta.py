@@ -4,6 +4,7 @@ Tests for building lipoteichoic acid (LT05, LT10, LT15, LT20) with Insane4MemPrO
 Run from the repository root with:  python -m unittest discover tests
 """
 
+import filecmp
 import os
 import re
 import unittest
@@ -64,6 +65,7 @@ class TestLTABuild(unittest.TestCase):
             itps += ["-lipid_itp", os.path.join(LTA_DIR, name + "_martini3.itp")]
         cls.log, cls.counts, gro = build(["-x", "10", "-y", "10", "-z", "30", "-u", "POPG:6", "-u", "LT05:1", "-u", "LT10:1",
                                           "-u", "LT15:1", "-u", "LT20:1", "-l", "POPE:3", "-l", "POPG:1"] + itps)
+        cls.gro = gro
         cls.mols, cls.box = read_gro(gro)
 
     def lta(self, name):
@@ -107,6 +109,16 @@ class TestLTABuild(unittest.TestCase):
         d[..., :2] -= self.box[:2] * np.round(d[..., :2] / self.box[:2])
         self.assertGreaterEqual(np.linalg.norm(d, axis=2).min(), 0.35)
 
+    def test_topology_includes_lta(self):
+        # Each LTA in the system is included after the Martini files, from a copy next to the topology
+        top_dir = os.path.dirname(self.gro)
+        with open(os.path.join(top_dir, "topol.top")) as f:
+            includes = re.findall(r'^#include "([^"]+)"', f.read(), re.M)
+        lta = [name + "_martini3.itp" for name in LENGTHS if self.counts.get(name, 0)]
+        self.assertEqual(includes[-len(lta):], lta)
+        for inc in lta:
+            self.assertTrue(filecmp.cmp(os.path.join(top_dir, inc), os.path.join(LTA_DIR, inc), shallow=False), inc)
+
     def test_counts_match_coordinates(self):
         built = {}
         for (resid, resname) in self.mols:
@@ -118,6 +130,19 @@ class TestLTABuild(unittest.TestCase):
         q = -self.counts.get("POPG", 0) + sum(CHARGES[n] * self.counts.get(n, 0) for n in LENGTHS)
         q += self.counts.get("NA", 0) - self.counts.get("CL", 0)
         self.assertEqual(q, 0)
+
+
+
+class TestLTAIncludesWithoutLipidItp(unittest.TestCase):
+    def test_shipped_topology_included(self):
+        # Without -lipid_itp, the topology shipped in mempro/LTA_Components is copied and included
+        log, counts, gro = build(["-x", "8", "-y", "8", "-z", "25", "-u", "POPG:4", "-u", "LT10:1", "-l", "POPG:1"])
+        top_dir = os.path.dirname(gro)
+        with open(os.path.join(top_dir, "topol.top")) as f:
+            top = f.read()
+        self.assertIn('#include "LT10_martini3.itp"', top)
+        self.assertNotIn("LT20_martini3.itp", top)
+        self.assertTrue(filecmp.cmp(os.path.join(top_dir, "LT10_martini3.itp"), os.path.join(LTA_DIR, "LT10_martini3.itp"), shallow=False))
 
 
 if __name__ == "__main__":

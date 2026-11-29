@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 
-import sys,math,random,os,re
+import sys,math,random,os,re,shutil
 import numpy as np
 import matplotlib.pyplot as plt
 import scipy as sp
@@ -3794,6 +3794,32 @@ def read_top_charges(fn):
 	return beads
 
 
+#Topology files for the lipoteichoic acids (LT05-LT20) in a system, for #include lines next to the topology top_path:
+#a -lipid_itp file that defines the molecule, otherwise a file of that name already next to the topology (to use your
+#own), otherwise the copy shipped with Insane4MemPrO (mempro/LTA_Components), copied next to the topology
+def lta_topologies(names,top_path):
+	top_dir = os.path.dirname(os.path.abspath(top_path))
+	given = {}
+	for fn in lipid_itps:
+		for name in read_lipid_itp(fn):
+			given[name] = fn
+	includes = []
+	for name in names:
+		if not (name in lipidsa and lipidsa[name][0].startswith("type_LT")):
+			continue
+		src = given.get(name,os.path.join(os.path.dirname(os.path.abspath(__file__)),"LTA_Components",name+"_martini3.itp"))
+		dst = os.path.join(top_dir,os.path.basename(src))
+		if not os.path.exists(dst):
+			if not os.path.exists(src):
+				print("WARNING: No topology found for "+name+"; add its #include to "+top_path+" by hand",file=sys.stderr)
+				continue
+			shutil.copy(src,dst)
+		elif name in given and not os.path.samefile(src,dst):
+			print("WARNING: "+dst+" already exists and is included for "+name+" instead of "+src,file=sys.stderr)
+		if os.path.basename(src) not in includes:
+			includes.append(os.path.basename(src))
+	return includes
+
 # The Martini 3 lipidome, for lipids without a built-in template
 lipidome_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lipidome_m3.dat")
 if os.path.exists(lipidome_file):
@@ -5727,6 +5753,8 @@ if options["-p"].value:
 		print('#include "martini_v3.0.0_ions_v1.itp"',file=top)
 		print('#include "martini_v3.0.0_solvents_v1.itp"',file=top)
 		print('#include "martini_v3.0.0_phospholipids_v1.itp"',file=top)
+		for inc in lta_topologies([m[0] for m in new_molecules if m[1] > 0],options["-p"].value):
+			print('#include "%s"'%inc,file=top)
 		if(PGL):
 			print('#include "PGL.itp"',file=top)
 
