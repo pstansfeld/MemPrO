@@ -128,7 +128,8 @@ class TestLTABuild(unittest.TestCase):
                 d = ltas[i][:, None, :] - ltas[j][None, :, :]
                 d[..., :2] -= self.box[:2] * np.round(d[..., :2] / self.box[:2])
                 closest = min(closest, np.linalg.norm(d, axis=2).min())
-        self.assertGreaterEqual(closest, 0.2)
+        # Insane4MemPrO checks 0.2 nm before writing; the .gro keeps 0.001 nm per coordinate
+        self.assertGreaterEqual(closest, 0.2 - 0.002)
 
     def test_counts_match_coordinates(self):
         built = {}
