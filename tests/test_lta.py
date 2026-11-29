@@ -97,6 +97,23 @@ class TestLTABuild(unittest.TestCase):
             self.assertGreater(z.max() - z.min(), 14.0)
             self.assertLess(z.max() - z.min(), 20.0)
 
+    def test_anchor_sugars_clear_of_other_lipids(self):
+        # The Glc2 anchor reaches onto the neighbours' head groups; those lipids are removed so that a back-mapping
+        # does not build a head group through a sugar ring
+        anchor = ("S1A", "S1B", "S1C", "S2A", "S2B", "S2C")
+        sugars = np.array([x for (resid, resname), beads in self.mols.items() if resname in LENGTHS for b, x in beads if b in anchor])
+        others = np.array([x for (resid, resname), beads in self.mols.items() if resname in ("POPE", "POPG") for _, x in beads])
+        d = sugars[:, None, :] - others[None, :, :]
+        d[..., :2] -= self.box[:2] * np.round(d[..., :2] / self.box[:2])
+        self.assertGreaterEqual(np.linalg.norm(d, axis=2).min(), 0.35)
+
+    def test_counts_match_coordinates(self):
+        built = {}
+        for (resid, resname) in self.mols:
+            built[resname] = built.get(resname, 0) + 1
+        for name in ("POPE", "POPG") + tuple(LENGTHS):
+            self.assertEqual(built.get(name, 0), self.counts.get(name, 0), name)
+
     def test_neutral(self):
         q = -self.counts.get("POPG", 0) + sum(CHARGES[n] * self.counts.get(n, 0) for n in LENGTHS)
         q += self.counts.get("NA", 0) - self.counts.get("CL", 0)
