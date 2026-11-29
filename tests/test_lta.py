@@ -107,6 +107,18 @@ class TestLTABuild(unittest.TestCase):
         d[..., :2] -= self.box[:2] * np.round(d[..., :2] / self.box[:2])
         self.assertGreaterEqual(np.linalg.norm(d, axis=2).min(), 0.35)
 
+    def test_lta_clear_of_each_other(self):
+        # LTA head groups all have the same shape, so neighbours put beads on top of each other at the same height
+        # (down to 0.005 nm, which CG minimisation cannot undo) unless one is turned
+        ltas = [np.array([x for _, x in beads]) for (resid, resname), beads in self.mols.items() if resname in LENGTHS]
+        closest = np.inf
+        for i in range(len(ltas)):
+            for j in range(i + 1, len(ltas)):
+                d = ltas[i][:, None, :] - ltas[j][None, :, :]
+                d[..., :2] -= self.box[:2] * np.round(d[..., :2] / self.box[:2])
+                closest = min(closest, np.linalg.norm(d, axis=2).min())
+        self.assertGreaterEqual(closest, 0.2)
+
     def test_counts_match_coordinates(self):
         built = {}
         for (resid, resname) in self.mols:
