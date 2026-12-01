@@ -68,6 +68,46 @@ class TestSymmetryAxis(unittest.TestCase):
         self.assertEqual(order,3)
         self.assertAlmostEqual(abs(axis[2]),1.0,places=6)
 
+    def write_filament(self, subunits, antiparallel=True):
+        # protofilaments along x (51 A rise, as in MreB); an antiparallel partner strand related by a twofold about z
+        rng = np.random.default_rng(7)
+        points = np.cumsum(rng.normal(scale=2.2,size=(80,3)),axis=0)
+        points -= points.mean(axis=0)
+        twofold = np.diag([-1.0,-1.0,1.0])
+        strands = [points] + ([points@twofold.T + [0.0,30.0,0.0]] if antiparallel else [])
+        path = tempfile.NamedTemporaryFile(mode="w",suffix=".pdb",delete=False)
+        serial,chain = 0,0
+        for strand in strands:
+            for subunit in range(subunits):
+                for resid,point in enumerate(strand + [51.0*subunit,0.0,0.0],1):
+                    serial += 1
+                    path.write("ATOM  %5d  CA  ALA %1s%4d    %8.3f%8.3f%8.3f  1.00 20.00           C\n"
+                        %(serial,chr(ord("A")+chain),resid,*point))
+                chain += 1
+        path.close()
+        return path.name
+
+    def test_antiparallel_double_filament_is_c2_about_the_normal(self):
+        for subunits in (1,2,3):
+            path = self.write_filament(subunits)
+            try:
+                axis,order,rmsd = detect_symmetry_axis(path)
+            finally:
+                os.unlink(path)
+            # the twofold between the strands, not the number of chains (2, 4, 6)
+            self.assertEqual(order,2)
+            self.assertAlmostEqual(abs(axis[2]),1.0,places=6)
+            self.assertLess(rmsd,1e-5)
+
+    def test_single_filament_has_no_axis(self):
+        # subunits related only by translation carry no rotation axis
+        path = self.write_filament(3,antiparallel=False)
+        try:
+            with self.assertRaisesRegex(ValueError,"do not support"):
+                detect_symmetry_axis(path)
+        finally:
+            os.unlink(path)
+
     def test_alignment_maps_axis_to_membrane_normal_and_preserves_distances(self):
         helper = PDB_helper("", False, 0, np.empty((0, 2)), False, False)
         helper.surface_poses = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
