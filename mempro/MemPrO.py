@@ -3910,17 +3910,17 @@ def detect_symmetry_axis(path):
 		components.append(component)
 
 	for component in sorted(components,key=len,reverse=True):
-		order = len(component)
-		if order < 2:
+		if len(component) < 2:
 			continue
-		step = 360.0/order
-		axes,weights = [],[]
+		# A matching pair is related either by a rotation about the symmetry axis (no shift along it) or, along a
+		# filament, by a translation (no rotation). Translations carry no axis and are left out, so in an antiparallel
+		# double filament (MreB) the axis comes from the twofold relating the two strands.
+		rotations = []
 		for (a,b),(rot,trans,rmsd) in fits.items():
 			if a not in component or b not in component:
 				continue
 			angle = float(np.degrees(np.arccos(np.clip((np.trace(rot)-1)/2,-1.0,1.0))))
-			steps = int(round(angle/step))
-			if steps < 1 or steps >= order or abs(angle-steps*step) > 25.0:
+			if angle < 5.0:
 				continue
 			values,vectors = np.linalg.eig(rot.T)
 			axis = np.real(vectors[:,np.argmin(np.abs(values-1.0))])
@@ -3928,10 +3928,24 @@ def detect_symmetry_axis(path):
 			axial_shift = abs(float(np.dot(trans,axis)))
 			if axial_shift > 3.0:
 				continue
-			axes.append(axis)
-			weights.append(max(0.01,1.0/(rmsd+0.1)**2))
-		if len(axes) < order-1:
+			rotations.append((a,b,angle,axis,max(0.01,1.0/(rmsd+0.1)**2)))
+		# every chain must be related to another by one of these rotations
+		if not rotations or {chain for a,b,*_ in rotations for chain in (a,b)} != component:
 			continue
+		# the order is the smallest n for which every rotation is a whole number of 360/n steps (not the number of
+		# chains, which overcounts a filament: an antiparallel 3+3 filament is C2, not C6)
+		order = None
+		for n in range(2,len(component)+1):
+			step = 360.0/n
+			tolerance = max(3.0,min(25.0,step/4))
+			if all(1 <= round(angle/step) < n and abs(angle-round(angle/step)*step) <= tolerance
+					for _,_,angle,_,_ in rotations):
+				order = n
+				break
+		if order is None:
+			continue
+		axes = [axis for _,_,_,axis,_ in rotations]
+		weights = [weight for *_,weight in rotations]
 		matrix = sum(weight*np.outer(axis,axis) for axis,weight in zip(axes,weights))
 		_,vectors = np.linalg.eigh(matrix)
 		axis = vectors[:,-1]
