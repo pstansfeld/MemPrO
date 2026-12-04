@@ -17,6 +17,12 @@ import re
 import shlex
 import sys
 from collections import defaultdict
+try:
+	from mempro import structure_io
+except ImportError:
+	#Run as a script from a clone
+	sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+	import structure_io
 
 PATH_TO_INSANE = os.environ.get("PATH_TO_INSANE", "")
 
@@ -3978,7 +3984,7 @@ def main():
 
 	#Reading command line args
 	parser = argparse.ArgumentParser(prog="MemPrO",description="Orients a protein in a membrane. Currently only for E-coli membranes, but this will change in future updates.")
-	parser.add_argument("-f", "--file_name",help = "Input file name (.pdb)")
+	parser.add_argument("-f", "--file_name",help = "Input file name (.pdb, .gro or .cif/.mmcif)")
 	parser.add_argument("-o","--output",help="Name of the output directory (Default: Orient)")
 	parser.add_argument("-ni","--iters",help="Number of minimisation iterations (Default: 150)")
 	parser.set_defaults(iters=150)
@@ -4287,15 +4293,6 @@ def run(args,argv):
 	if(not os.path.exists(fn)):
 		print("ERROR: Cannot find file: "+fn)
 		exit()
-	symmetry_axis = None
-	symmetry_order = None
-	symmetry_rmsd = None
-	if args.symmetry:
-		try:
-			symmetry_axis,symmetry_order,symmetry_rmsd = detect_symmetry_axis(fn)
-		except ValueError as err:
-			raise SystemExit("ERROR: --symmetry: "+str(err)) from err
-		print("Detected C%d symmetry axis (mean chain-fit RMSD %.2f A)"%(symmetry_order,symmetry_rmsd))
 
 	orient_dir = args.output
 
@@ -4329,6 +4326,22 @@ def run(args,argv):
 		if(not any(a in ("-topo","--topology") for a in argv)):
 			topology_ranks = 0
 		topology_ranks = min(topology_ranks,1)
+
+	#A .gro or .cif input is read and written as a PDB in the output directory, which is then used as the input
+	try:
+		fn = structure_io.as_pdb(fn,orient_dir,list(Reses)+[r.strip() for r in add_reses if r.strip()])
+	except (ValueError,IndexError) as err:
+		raise SystemExit("ERROR: Could not read "+fn+": "+str(err)) from err
+
+	symmetry_axis = None
+	symmetry_order = None
+	symmetry_rmsd = None
+	if args.symmetry:
+		try:
+			symmetry_axis,symmetry_order,symmetry_rmsd = detect_symmetry_axis(fn)
+		except ValueError as err:
+			raise SystemExit("ERROR: --symmetry: "+str(err)) from err
+		print("Detected C%d symmetry axis (mean chain-fit RMSD %.2f A)"%(symmetry_order,symmetry_rmsd))
 
 	timer = time.time()
 	if(len(add_reses) > 0):

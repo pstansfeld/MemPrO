@@ -69,7 +69,7 @@ Compiled code is cached in `~/.cache/mempro/jax`, so runs after the first one st
 
 ## Outputs
 
-MemPrO is intended to be run on PDB files, and will output the following files:
+MemPrO is intended to be run on PDB files (`.gro` and `.cif` are read too, see `-f`), and will output the following files:
 
 * **orientation.txt** — Contains general information about all of the final minima. In general rank 1 is the best orientation, however there are cases where this is not true. `orientation.txt` can then be used to determine the best orientation.
 
@@ -95,7 +95,9 @@ With `-sl` only `oriented.pdb`, the rank 1 configuration, is written (see the `-
 
 **-h, --help** — Displays a help message with all possible flags.
 
-**-f, --file_name** — Input PDB file for the protein to orient. The protein can be either atomistic or coarse grained; the code detects which automatically and ignores unknown atom/bead types. It is recommended that the PDB file has no missing atoms, as this can reduce orientation quality.
+**-f, --file_name** — Input structure of the protein to orient: PDB (`.pdb`), GROMACS (`.gro`) or mmCIF (`.cif`, `.mmcif`). The protein can be either atomistic or coarse grained; the code detects which automatically and ignores unknown atom/bead types. It is recommended that the PDB file has no missing atoms, as this can reduce orientation quality.
+
+  A `.gro` or `.cif` input is read and written as `NAME_input.pdb` in the output directory, which MemPrO then uses, and the outputs are PDB files as usual. From a `.gro` file only the first frame is read, and residues MemPrO does not know (water, ions, lipids, unless given with `-res`) are ignored. A new chain starts wherever the residue number goes down, and as `.gro` files have no B-factors, `-w` weights all residues equally. Force-field residue names such as `HSD`, `HIE` and `CYX` are read as the standard residue. From a `.cif` file the author chain, residue name and number are used, as in a PDB file; only the first model and first alternate location are kept, and chain names longer than one character are given single-character names (printed when this happens).
 
 **-o, --output** — Name of the output directory. Defaults to `Orient/` in the current working directory.
 
