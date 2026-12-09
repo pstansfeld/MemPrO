@@ -1,4 +1,9 @@
 # MemPrO
+
+<p>
+  <img src="assets/logo.svg" alt="MemPrO logo" width="310">
+</p>
+
 Membrane Protein Orientation in Lipid Bilayers. The paper associated with this code can be found [here](https://doi.org/10.1021/acs.jctc.5c01433).
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/pstansfeld/MemPrO/blob/main/MemPrO_Colab.ipynb)
