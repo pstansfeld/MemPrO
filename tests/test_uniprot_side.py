@@ -82,3 +82,13 @@ class TestUniProt(unittest.TestCase):
         self.record["features"].pop()
         sign, _ = u.choose(ctx, 2, self.meta, self.positions, -1, 1)
         self.assertEqual(sign, -1)
+
+    def test_streamlined_cli(self):
+        from mempro import MemPrO
+        for options, expected in [([], False), (["-uni", "P0A940"], True),
+                                  (["--uniprot"], True), (["--uniprot", "--uniprot-report"], True)]:
+            with patch("sys.argv", ["mempro", "-f", "test.pdb"] + options), patch.object(MemPrO, "run") as run:
+                MemPrO.main()
+            args = run.call_args.args[0]
+            self.assertEqual(args.streamlined, expected)
+            self.assertEqual(args.uniprot_report, "--uniprot-report" in options)
