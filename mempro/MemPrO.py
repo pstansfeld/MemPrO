@@ -18,11 +18,11 @@ import shlex
 import sys
 from collections import defaultdict
 try:
-	from mempro import structure_io
+	from mempro import structure_io, uniprot_side
 except ImportError:
 	#Run as a script from a clone
 	sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
-	import structure_io
+	import structure_io, uniprot_side
 
 PATH_TO_INSANE = os.environ.get("PATH_TO_INSANE", "")
 
@@ -4014,6 +4014,9 @@ def main():
 	parser.set_defaults(long_axis="on")
 	parser.add_argument("-side","--sidedness",choices=["auto","off"],help="Which way up the protein goes: auto puts the extracellular side up (Insane4MemPrO -u) and the cytoplasmic side (the periplasm, for outer-membrane proteins) at -z (-l), from lipid anchors and beta-barrels, or positive-inside for helical proteins; off keeps MemPrO's orientation (Default: auto)")
 	parser.set_defaults(sidedness="auto")
+	parser.add_argument("-uni", "--uniprot", action="append", nargs="?", const="auto",
+	                    type=uniprot_side.parse_key, metavar="ACCESSION",
+	                    help="Check final sidedness against UniProt domains without changing orientation. Repeat for complexes. Without an accession use AF filename, mmCIF _struct_ref or PDB DBREF.")
 	parser.add_argument("--symmetry",action="store_true",help="Automatically detect a cyclic symmetry axis from matching protein chains and constrain it to the membrane normal (Default: off)")
 	parser.set_defaults(symmetry=False)
 	parser.add_argument("-itp","--itp_file",help="Path to force field (martini_v3.itp)")
@@ -4054,6 +4057,8 @@ def main():
 	parser.add_argument("-batch","--batch",help="Orient many proteins in this one process (compiled programs are kept between them): a file with one protein per line, the input PDB and its working directory separated by a tab. Each protein runs as mempro -f <input> -o <directory>/Orient/ with the other options given, writing the screen output to <directory>/mempro.log and the exit code and seconds to <directory>/done.txt; proteins with a done.txt are skipped. Several processes can share one file: each protein is claimed by the first to reach it")
 	parser.set_defaults(batch=None)
 	args = parser.parse_args()
+	if args.uniprot and (args.dual_membrane or args.curvature):
+		parser.error("--uniprot requires a single flat membrane")
 
 	if args.batch is not None:
 		run_batch(args,sys.argv)
@@ -4447,6 +4452,8 @@ def run(args,argv):
 
 	print("Writing data...")
 	Mem_test.write_oriented(fn,orient_dir," ".join(argv),flipper,args.sidedness)
+	if args.uniprot:
+		uniprot_side.write_report(args.file_name, args.uniprot, orient_dir, len(Mem_test.rank_flips), final_dir)
 	print("Done")
 
 	if(build_system > 0):

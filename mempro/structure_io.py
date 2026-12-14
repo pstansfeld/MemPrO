@@ -114,8 +114,8 @@ def _cif_tokens(line):
     return tokens
 
 
-def _cif_atom_site(path):
-    """Column names and rows of the _atom_site loop of an mmCIF file."""
+def cif_loop(path, category):
+    """Column names and rows of one specified loop of an mmCIF file."""
     with open(path) as fh:
         lines = fh.read().splitlines()
     i = 0
@@ -125,17 +125,17 @@ def _cif_atom_site(path):
             j = i + 1
             while j < n and not lines[j].strip():
                 j += 1
-            if j < n and lines[j].strip().startswith("_atom_site."):
+            if j < n and lines[j].strip().startswith(category + "."):
                 break
         i += 1
     else:
-        raise ValueError("%s has no _atom_site loop (no atoms)" % path)
+        return [], []
     i += 1
     columns = []
     while i < n:
         stripped = lines[i].strip()
-        if stripped.startswith("_atom_site."):
-            columns.append(stripped.split()[0][len("_atom_site."):])
+        if stripped.startswith(category + "."):
+            columns.append(stripped.split()[0][len(category + "."):])
         elif stripped:
             break
         i += 1
@@ -166,13 +166,15 @@ def _cif_atom_site(path):
             rows.append(pending[:len(columns)])
             pending = pending[len(columns):]
     if pending:
-        raise ValueError("%s: the _atom_site loop ends part way through an atom" % path)
+        raise ValueError(f"{path}: the {category} loop ends part way through a row")
     return columns, rows
 
 
 def read_cif(path):
     """Atoms of the first model of an mmCIF file, as dicts (coordinates in A)."""
-    columns, rows = _cif_atom_site(path)
+    columns, rows = cif_loop(path, "_atom_site")
+    if not columns:
+        raise ValueError("%s has no _atom_site loop (no atoms)" % path)
     index = {name: k for k, name in enumerate(columns)}
 
     def column(*names):
