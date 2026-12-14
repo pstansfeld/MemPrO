@@ -2817,7 +2817,7 @@ class MemBrain:
 			if(err_val != 0):
 				print("WARNING: There was an error when trying to build the system. Check -bd_args are correct.")
 	#Writes a pdb using a given file as a template and replacing positions
-	def write_oriented(self,temp_fn,orient_dir,run_cmd,flip,sidedness="auto"):
+	def write_oriented(self,temp_fn,orient_dir,run_cmd,flip,sidedness="auto",uni=None):
 		self.flip = flip
 		lfile = open(temp_fn,"r")
 		content = lfile.read()
@@ -2825,11 +2825,14 @@ class MemBrain:
 		content = content.split("\n")
 		#Bead names, residues and chains of the beads in self.all_poses (same order), for -side
 		side_meta = []
+		uni_meta = []
 		for c in content:
 			if len(c) > 54 and "[" not in c and c.startswith("ATOM"):
 				pos = np.array([float(c[30:38]),float(c[38:46]),float(c[46:54])])
 				if(not np.any(np.isnan(pos))):
 					side_meta.append((c[12:16],c[17:21],int(c[22:26]),c[21]))
+					if uni is not None:
+						uni_meta.append((c[12:16],c[17:21],c[22:27],c[21]))
 		#Each rank's turn: -flip, times -1 where -side auto turns the protein over. A turn is 180 degrees about x
 		#(y and z change sign), not a mirror image
 		self.rank_flips = []
@@ -2889,6 +2892,10 @@ class MemBrain:
 				#Every rank's verdict is in its info file; rank 1 is printed
 				if(i == 0):
 					print(("WARNING: " if side_warning else "")+"Sidedness (rank 1): "+side_note+(". Check which way up it is and use -flip if needed." if side_warning else ""))
+			if uni is not None:
+				# Remove the manual flip from the starting sign. Apply it last.
+				rank_flip,uni_note = uniprot_side.choose(uni,i+1,uni_meta,orient_poses,rank_flip*flip,flip)
+				side_note += " (initial)\n"+uni_note
 			self.rank_flips.append(rank_flip)
 			infos.write("Sidedness (-side): "+side_note+"\n")
 			ranks.write(str(i+1)+"\t "+str(form(min_pots[i]))+"\t"+str(form(min_hits[i]))+"\t"+str(form(self.re_rank_pots[i]))+"\t"+str(form(self.re_rank_disses[i]))+"\t"+str(form(self.re_rank_vals[i]))+"\n")#+"\t"+str(pm)+"\t"+str(mm)+"\n")
@@ -4016,7 +4023,7 @@ def main():
 	parser.set_defaults(sidedness="auto")
 	parser.add_argument("-uni", "--uniprot", action="append", nargs="?", const="auto",
 	                    type=uniprot_side.parse_key, metavar="ACCESSION",
-	                    help="Check final sidedness against UniProt domains without changing orientation. Repeat for complexes. Without an accession use AF filename, mmCIF _struct_ref or PDB DBREF.")
+	                    help="Use consistent UniProt domains on both sides to orient the whole assembly. Repeat for complexes. Without an accession use AF filename, mmCIF _struct_ref or PDB DBREF.")
 	parser.add_argument("--symmetry",action="store_true",help="Automatically detect a cyclic symmetry axis from matching protein chains and constrain it to the membrane normal (Default: off)")
 	parser.set_defaults(symmetry=False)
 	parser.add_argument("-itp","--itp_file",help="Path to force field (martini_v3.itp)")
@@ -4451,9 +4458,10 @@ def run(args,argv):
 		print("Done")
 
 	print("Writing data...")
-	Mem_test.write_oriented(fn,orient_dir," ".join(argv),flipper,args.sidedness)
-	if args.uniprot:
-		uniprot_side.write_report(args.file_name, args.uniprot, orient_dir, len(Mem_test.rank_flips), final_dir)
+	uni = uniprot_side.load_records(args.file_name,args.uniprot) if args.uniprot else None
+	Mem_test.write_oriented(fn,orient_dir," ".join(argv),flipper,args.sidedness,uni)
+	if uni is not None:
+		uniprot_side.save(uni,final_dir or orient_dir)
 	print("Done")
 
 	if(build_system > 0):

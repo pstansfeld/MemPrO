@@ -1,4 +1,4 @@
-"""Opt-in, read-only validation of the final orientation against UniProtKB."""
+"""Opt-in selection of membrane sidedness against UniProtKB."""
 import argparse
 import json
 import math
@@ -65,19 +65,6 @@ def fetch(key):
     return data
 
 
-def backbone(path):
-    chains = defaultdict(dict)
-    with open(path) as source:
-        for line in source:
-            if not line.startswith("ATOM  ") or line[12:16].strip() not in ("CA", "BB"):
-                continue
-            aa = AA_RESNAMES.get(line[17:21].strip(), "X")
-            z = float(line[46:54])
-            if math.isfinite(z):
-                chains[line[21]].setdefault(line[22:27], (aa, z))
-    return chains
-
-
 def map_depths(residues, sequence, width=7):
     """Use only exact, unique sequence anchors. PDB numbering may be offset."""
     query = "".join(aa for aa, z in residues)
@@ -129,7 +116,7 @@ def score(record, depths):
     return rows
 
 
-def validate(filename, requested, directory, ranks):
+def load_records(filename, requested):
     records, warnings = {}, []
     keys = set(requested)
     if "auto" in keys:
@@ -145,46 +132,72 @@ def validate(filename, requested, directory, ranks):
             records[key] = fetch(key)
         except (OSError, ValueError) as exc:
             warnings.append(f"{key}: {exc}")
-    reports = []
-    for rank in range(1, ranks+1):
-        folder = Path(directory) / f"Rank_{rank}"
-        chains = backbone(folder / f"oriented_rank_{rank}.pdb")
-        results = {}
-        for chain, residues in chains.items():
-            matches = {}
-            for key, data in records.items():
-                depths = map_depths(list(residues.values()), data["sequence"]["value"])
-                if depths:
-                    matches[key] = depths
-            if len(matches) != 1:
-                results[chain] = dict(status="ambiguous" if matches else "unmapped")
-                continue
-            key, depths = next(iter(matches.items()))
-            rows = score(records[key], depths)
-            results[chain] = dict(accession=key, mapped=len(depths), domains=rows)
-        rows = [row for c in results.values() for row in c.get("domains", [])]
-        counts = {s: sum(r["result"] == s for r in rows) for s in ("agree", "conflict", "excluded")}
-        status = "review" if counts["conflict"] else "consistent" if counts["agree"] else "unresolved"
-        note = f"UniProt rank {rank}: {status}, {counts['agree']} agree, {counts['conflict']} conflict, {counts['excluded']} excluded"
-        reports.append(dict(rank=rank, status=status, counts=counts, chains=results))
-        if rank == 1:
-            for warning in warnings:
-                print("WARNING: UniProt", warning)
-            print(note)
-        with (folder / f"info_rank_{rank}.txt").open("a") as info:
-            print("\n"+note, file=info)
-    return dict(accessions=sorted(keys), warnings=warnings, ranks=reports)
+    for warning in warnings:
+        print("WARNING: UniProt", warning)
+    return records, dict(accessions=sorted(keys), warnings=warnings, ranks=[])
 
 
 def parse_key(value):
     return "auto" if value == "auto" else accession(value)
 
 
-def write_report(filename, requested, directory, ranks, final_dir=None):
-    path = Path(final_dir or directory) / "uniprot_sidedness.json"
+def evaluate(records, metadata, positions, sign):
+    chains = defaultdict(dict)
+    for (atom, name, number, chain), pos in zip(metadata, positions, strict=True):
+        if atom.strip() in ("CA", "BB") and math.isfinite(pos[2]):
+            aa = AA_RESNAMES.get(name.strip(), "X")
+            chains[chain].setdefault(number, (aa, round(sign*float(pos[2]), 3)))
+    results = {}
+    for chain, residues in chains.items():
+        matches = {}
+        for key, data in records.items():
+            depths = map_depths(list(residues.values()), data["sequence"]["value"])
+            if depths:
+                matches[key] = depths
+        if len(matches) != 1:
+            results[chain] = dict(status="ambiguous" if matches else "unmapped")
+            continue
+        key, depths = next(iter(matches.items()))
+        rows = score(records[key], depths)
+        results[chain] = dict(accession=key, mapped=len(depths), domains=rows)
+    rows = [row for c in results.values() for row in c.get("domains", [])]
+    counts = {s: sum(r["result"] == s for r in rows) for s in ("agree", "conflict", "excluded")}
+    return results, counts
+
+
+def choose(context, rank, metadata, positions, initial, manual):
+    """Select a single sign for y and z of every atom, before writing any files."""
+    records, report = context
+    sign = initial
     try:
-        report = validate(filename, requested, directory, 1 if final_dir else ranks)
-    except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
-        print("WARNING: UniProt validation unavailable:", exc)
-        report = dict(warnings=[str(exc)], ranks=[])
-    path.write_text(json.dumps(report, indent=2)+"\n")
+        chains, before = evaluate(records, metadata, positions, initial)
+        both = any({r["expected_sign"] for r in chain.get("domains", [])
+                    if r["result"] != "excluded"} == {-1, 1} for chain in chains.values())
+        decisive = both and not (before["agree"] and before["conflict"])
+        if decisive and before["conflict"]:
+            sign *= -1
+        correction = sign != initial
+        sign *= manual
+        chains, counts = evaluate(records, metadata, positions, sign)
+        status = "review" if counts["conflict"] else "consistent" if decisive else "unresolved"
+        report["ranks"].append(dict(rank=rank, status=status, initial_counts=before,
+                                    corrected=correction, manual_flip=manual < 0,
+                                    counts=counts, chains=chains))
+        action = "turned over" if correction else "confirmed" if decisive else "fallback"
+        if manual < 0:
+            action += ", then manual flip"
+        note = (f"UniProt rank {rank}: {action}, {status}, {counts['agree']} agree, "
+                f"{counts['conflict']} conflict, {counts['excluded']} excluded")
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        sign = initial * manual
+        note = f"UniProt rank {rank}: unresolved ({exc})"
+        report["warnings"].append(note)
+        report["ranks"].append(dict(rank=rank, status="unresolved"))
+    if rank == 1:
+        print(note)
+    return sign, note
+
+
+def save(context, directory):
+    path = Path(directory) / "uniprot_sidedness.json"
+    path.write_text(json.dumps(context[1], indent=2)+"\n")

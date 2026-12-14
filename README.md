@@ -104,7 +104,7 @@ With `-sl` only `oriented.pdb`, the rank 1 configuration, is written (see the `-
 
   A `.gro` or `.cif` input is read and written as `NAME_input.pdb` in the output directory, which MemPrO then uses, and the outputs are PDB files as usual. From a `.gro` file only the first frame is read, and residues MemPrO does not know (water, ions, lipids, unless given with `-res`) are ignored. A new chain starts wherever the residue number goes down, and as `.gro` files have no B-factors, `-w` weights all residues equally. Force-field residue names such as `HSD`, `HIE` and `CYX` are read as the standard residue. From a `.cif` file the author chain, residue name and number are used, as in a PDB file; only the first model and first alternate location are kept, and chain names longer than one character are given single-character names (printed when this happens).
 
-**-uni, --uniprot [ACCESSION]** — Check the final coordinates against UniProtKB topological domains. This optional check leaves the orientation, ranking, and any manual `-flip` unchanged. It requires a single flat membrane.
+**-uni, --uniprot [ACCESSION]** — Use UniProtKB topological domains to orient the whole assembly. When at least one mapped chain has scored domains on both sides and all scored domains agree on a reversal, MemPrO rotates every chain together by 180° around x before writing the PDB and building the membrane. Otherwise the initial orientation is retained. An explicit `-flip` is applied last and can override UniProt. It requires a single flat membrane.
 
 ```bash
 mempro -f AF-P0A6W3-F1-model_v6.cif --uniprot
@@ -112,11 +112,11 @@ mempro -f protein.pdb -uni P0A6W3
 mempro -f complex.pdb -uni P0A940 -uni P77774
 ```
 
-Without an accession, MemPrO looks for a canonical AlphaFold filename, a UniProt reference in an mmCIF `_struct_ref` loop or a PDB `DBREF` record. For other files, supply the canonical accession explicitly. Each unique accession is requested once per input from UniProtKB. No coordinates or query sequences are uploaded. With this option omitted there are no UniProt requests.
+Without an accession, MemPrO looks for a canonical AlphaFold filename, a UniProt reference in mmCIF `_struct_ref` or a PDB `DBREF` record. For other files, supply the canonical accession explicitly. Each unique accession is requested once per input from UniProtKB. No coordinates or query sequences are uploaded. With this option omitted there are no UniProt requests.
 
 The check uses exact sequences or unique seven-residue sequence matches covering at least 70% of the observed chain and at least 14 residues. Chains without a unique assignment remain unscored. Each exact-boundary domain needs two mapped Cα or BB positions and a median depth at least 10 Å from the midplane. These are pilot thresholds. Cytoplasm, mitochondrial matrix and stroma are on the negative side. Extracellular and lumenal regions are positive. Periplasm is positive when paired with cytoplasm and negative when paired with extracellular annotations.
 
-Inspect `uniprot_sidedness.json` in the output directory for per-chain mappings, evidence, exclusions and signed depths in Å. Any disagreement gives `review`, no usable evidence gives `unresolved`, and `consistent` means the scored domains agree. Check coverage before interpreting this result. One-sided or inferred annotations alone cannot establish orientation. Streamlined runs report rank 1 only. Missing data or network failure leaves the physical result available.
+Inspect `uniprot_sidedness.json` in the output directory for per-chain mappings, evidence, exclusions and signed depths in Å. Any disagreement gives `review`, no usable evidence gives `unresolved`, and `consistent` means the scored domains agree. Check coverage before interpreting this result. One-sided or inferred annotations alone cannot establish orientation. The coordinates are in `Rank_1/oriented_rank_1.pdb` or `oriented.pdb` with `-sl`. Missing data or network failure leaves the physical result available.
 
 **-o, --output** — Name of the output directory. Defaults to `Orient/` in the current working directory.
 

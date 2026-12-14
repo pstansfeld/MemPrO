@@ -40,23 +40,45 @@ class TestUniProt(unittest.TestCase):
             path.write_text("DBREF  1ABC A    1   360  UNP    P0A6W3   MRAY_ECOLI\n")
             self.assertEqual(u.discover(path), ["P0A6W3"])
 
-    def test_two_ranks(self):
-        record = dict(sequence=dict(value="AAAA"), features=[
+    def setUp(self):
+        self.record = dict(sequence=dict(value="AAAA"), features=[
             domain("Cytoplasmic", 1, 2), domain("Periplasmic", 3, 4)])
+        self.meta = [("CA", "ALA", i, "A") for i in range(4)]
+        self.positions = [(0, 1, z) for z in (-12, -13, 12, 13)]
+
+    def test_whole_complex_and_manual_flip(self):
+        with patch.object(u, "fetch", return_value=self.record) as get:
+            ctx = u.load_records("", ["P0A6W3"])
+        meta = self.meta + [("CA", "GLY", 1, "B")]
+        positions = self.positions + [(4, 5, 6)]
+        for rank, initial, manual in [(1, -1, 1), (2, 1, 1), (3, -1, -1)]:
+            sign, _ = u.choose(ctx, rank, meta, positions, initial, manual)
+            self.assertEqual(sign, manual)
+        get.assert_called_once()
+        ranks = ctx[1]["ranks"]
+        self.assertEqual([r["corrected"] for r in ranks], [True, False, True])
+        self.assertEqual([r["status"] for r in ranks], ["consistent", "consistent", "review"])
+        self.assertEqual(ranks[0]["chains"]["B"]["status"], "unmapped")
+        self.assertEqual(ranks[0]["initial_counts"]["conflict"], 2)
+        self.assertEqual(ranks[0]["counts"]["agree"], 2)
+
+    def test_missing_or_disputed_evidence(self):
+        with patch.object(u, "fetch", side_effect=TimeoutError("offline")):
+            ctx = u.load_records("", ["P0A6W3"])
+        sign, _ = u.choose(ctx, 1, self.meta, self.positions, -1, 1)
+        self.assertEqual(sign, -1)
         with tempfile.TemporaryDirectory() as tmp:
-            for rank, sign in enumerate((1, -1), 1):
-                folder = Path(tmp)/f"Rank_{rank}"
-                folder.mkdir()
-                pdb = folder/f"oriented_rank_{rank}.pdb"
-                pdb.write_text("".join(
-                    f"ATOM  {i:5d}  CA  ALA A{i+50:4d}    {0.:8.3f}{0.:8.3f}{sign*z:8.3f}\n"
-                    for i,z in enumerate((-12,-13,12,13))))
-            with patch.object(u, "fetch", return_value=record) as get:
-                report = u.validate("", ["P0A6W3"], tmp, 2)
-            get.assert_called_once()
-            self.assertEqual([r["status"] for r in report["ranks"]], ["consistent", "review"])
-            with patch.object(u, "fetch", side_effect=TimeoutError("offline")):
-                u.write_report("", ["P0A6W3"], tmp, 2)
+            u.save(ctx, tmp)
             report = json.loads((Path(tmp)/"uniprot_sidedness.json").read_text())
             self.assertEqual(report["ranks"][0]["status"], "unresolved")
             self.assertTrue(report["warnings"])
+        with patch.object(u, "fetch", return_value=self.record):
+            ctx = u.load_records("", ["P0A6W3"])
+        second = [(a, r, i, "B") for a, r, i, c in self.meta]
+        sign, _ = u.choose(ctx, 1, self.meta + second,
+                           self.positions + self.positions[::-1], -1, 1)
+        self.assertEqual(sign, -1)
+        self.assertEqual(ctx[1]["ranks"][0]["status"], "review")
+        self.record["features"].pop()
+        sign, _ = u.choose(ctx, 2, self.meta, self.positions, -1, 1)
+        self.assertEqual(sign, -1)
