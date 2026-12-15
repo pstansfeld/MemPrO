@@ -152,6 +152,41 @@ class TestDeformationTwoMembranes(unittest.TestCase):
         self.assertAlmostEqual(separation(deformed) - separation(flat_layers), 0.3, delta=0.08)
 
 
+class TestDeformationThinning(unittest.TestCase):
+    def test_thinned_leaflets_do_not_interpenetrate(self):
+        # MemPrOD thins the membrane near a protein by moving each leaflet's reference plane towards the midplane.
+        # The tails must shorten with it: unscaled, they reached through the midplane, so beads of opposite leaflets
+        # landed on top of each other (CCD2MD 1QD6: 0.01 nm apart, infinite force in the first CG minimisation).
+        data = tempfile.mkdtemp(prefix="insane_thin_")
+        TMP_DIRS.append(data)
+        lin = np.linspace(-50, 50, 34)
+        gx, gy = np.meshgrid(lin, lin, indexing="ij")
+        thick = 30.0 * (1 - 0.35 * np.exp(-(gx ** 2 + gy ** 2) / (2 * 15.0 ** 2)))  # 35% thinner at the centre
+        pos = np.stack([np.zeros(gx.shape), thick], axis=-1)
+        for name, arr in (("Membrane_pos", pos), ("Rotation_matrix", np.eye(3)), ("Z_change", np.array(0.0)),
+                          ("Xlin", lin), ("Ylin", lin)):
+            np.savez(os.path.join(data, name + ".npz"), arr)
+        log, counts, gro = build(["-x", "10", "-y", "10", "-z", "10", "-l", "DPPC", "-def", data + "/"], ions=False)
+        with open(gro) as f:
+            lines = f.read().split("\n")
+        n = int(lines[1])
+        box = np.array([float(v) for v in lines[2 + n].split()[:3]])
+        rows = [r for r in lines[2:2 + n] if r[5:10].strip() == "DPPC"]
+        resid = np.array([int(r[:5]) for r in rows])
+        xyz = np.array([[float(r[20:28]), float(r[28:36]), float(r[36:44])] for r in rows])
+        po4 = {i: z for i, z, r in zip(resid, xyz[:, 2], rows) if r[10:15].strip() == "PO4"}
+        mid = np.median(list(po4.values()))
+        upper = np.array([po4[i] > mid for i in resid])
+        tails = np.array([r[10:15].strip() in ("C4A", "C4B") for r in rows])
+        # every tail end stays on its own side of the midplane
+        self.assertTrue(np.all(xyz[tails & upper, 2] > mid), xyz[tails & upper, 2].min() - mid)
+        self.assertTrue(np.all(xyz[tails & ~upper, 2] < mid), xyz[tails & ~upper, 2].max() - mid)
+        # and no bead of one leaflet sits within 0.1 nm of a bead of the other
+        tree = cKDTree(np.mod(xyz, box), boxsize=box)
+        close = [(i, j) for i, j in tree.query_pairs(0.1) if upper[i] != upper[j]]
+        self.assertEqual(close, [])
+
+
 class TestPeptidoglycan(unittest.TestCase):
     def test_pg_layer_from_shipped_components(self):
         # A PG layer between two membranes, built in an empty folder: Insane4MemPrO finds the NAM, NAG and peptide

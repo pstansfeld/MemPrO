@@ -5174,10 +5174,18 @@ if lipL:
 					vgrid = tailsUs[gi]
 				else:
 					vgrid = tailsLs[gi]
+				#MemPrOD's thickness scale moves the reference (head) plane of each leaflet towards or away from the
+				#midplane, so the tails are scaled with it. Unscaled, the tails of a thinned region reach through the
+				#midplane into the other leaflet, where beads of opposite leaflets can land on top of each other
+				#(infinite forces in the first minimisation).
+				_,mtdef = deformation_at(gi,path[0][0]+pos[0],path[0][1]+pos[1],pbcx,pbcy)
+				mtdef = float(mtdef)
 				new_poses = []
 				for ai in range(az.shape[0]):
 					vi = 0
 					indv = -leaflet*((az[ai]-pos[2])/vgrid[-1])*len(vgrid)
+					if indv > 0:
+						indv *= mtdef
 					indv_f = np.floor(indv)
 					indv_c = np.ceil(indv)
 					indv_p = indv_c-indv
