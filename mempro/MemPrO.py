@@ -198,6 +198,20 @@ SIDE_FLANK = 10.0
 SIDE_PI_RATIO = 2.0
 SIDE_PI_MIN = 3
 
+def membrane_passes(z,half):
+	"""How many times a backbone segment (heights z, midplane at 0) passes through the membrane's core: moves from below
+	-half/2 to above +half/2 or back. A domain that dips into the membrane from one side never passes; a barrel's
+	strands pass even where their turns stay within the hydrophobic thickness (outer membranes are thinner than the
+	membrane fitted)."""
+	state,n = 0,0
+	for v in z:
+		s_ = 1 if v > half/2 else (-1 if v < -half/2 else 0)
+		if s_:
+			if state and s_ != state:
+				n += 1
+			state = s_
+	return n
+
 def membrane_side(xyz,atomnames,resnames,resnums,chains,half):
 	"""
 	Which way up a membrane protein should be, from its beads (xyz in A, membrane midplane at z = 0, half the
@@ -244,10 +258,16 @@ def membrane_side(xyz,atomnames,resnames,resnums,chains,half):
 			pair = tm[2:]&tm[:-2]
 			if pair.sum() < SIDE_MIN_TM//2:
 				continue
-			if np.median(np.linalg.norm(q[2:]-q[:-2],axis=1)[pair]) < SIDE_STRAND_RISE:
-				helices += 1
+			# Passes through the membrane's core (membrane_passes). A domain that only dips into the membrane from one
+			# side (the cytochrome of a photosynthetic reaction centre, 5M7L) is no evidence of how the protein
+			# crosses it.
+			passes = membrane_passes(z,half)
+			if not passes:
 				continue
-			barrels += 1
+			if np.median(np.linalg.norm(q[2:]-q[:-2],axis=1)[pair]) < SIDE_STRAND_RISE:
+				helices += passes
+				continue
+			barrels += passes
 			# Where the segment last leaves the membrane, if it ends at a chain end and does leave (one ending in the
 			# membrane, or at missing residues, says nothing about the C-terminus)
 			last = np.where(tm)[0][-1]
@@ -268,7 +288,9 @@ def membrane_side(xyz,atomnames,resnames,resnums,chains,half):
 	low = "low-confidence (%s)"
 	none = "no evidence for which side is which; orientation kept"
 
-	if helices and not barrels:
+	# Helical unless strand passes outnumber helical ones: one irregular, extended crossing among many helices (an
+	# RC-LH1 complex, 9K3Q) does not make a helical protein a beta-barrel
+	if helices and helices >= barrels:
 		reasons.append("helical: "+kr_note)
 		if max(kr_up,kr_down) >= SIDE_PI_RATIO*min(kr_up,kr_down) and abs(kr_up-kr_down) >= SIDE_PI_MIN:
 			return sign(kr_down,kr_up),reasons,None
