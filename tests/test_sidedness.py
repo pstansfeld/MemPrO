@@ -170,5 +170,66 @@ class TestSidedness(unittest.TestCase):
         self.assertIn("disagree", warning)
 
 
+def helix_bundle(n=7, k_down=8, k_up=1, chain="A", first=1):
+    """BB beads of n helices across the membrane (1.5 A rise, 5.5 A two residues apart), Lys/Arg near the ends."""
+    pts = []
+    for h in range(n):
+        cx, cy = 10 * np.cos(h), 10 * np.sin(h)
+        t = np.arange(26)
+        zs = -19 + 1.5 * t if h % 2 == 0 else 19 - 1.5 * t
+        pts += [(cx + 2.3 * np.cos(1.745 * j), cy + 2.3 * np.sin(1.745 * j), z) for j, z in zip(t, zs)]
+    xyz = np.array(pts)
+    names = np.array(["LEU"] * len(xyz), dtype=object)
+    names[np.where(xyz[:, 2] < -15)[0][:k_down]] = "LYS"
+    names[np.where(xyz[:, 2] > 15)[0][:k_up]] = "ARG"
+    n = len(xyz)
+    return xyz, ["BB"] * n, list(names), list(range(first, first + n)), [chain] * n
+
+
+def join(*proteins):
+    return (np.vstack([p[0] for p in proteins]), sum((p[1] for p in proteins), []), sum((p[2] for p in proteins), []),
+            sum((p[3] for p in proteins), []), sum((p[4] for p in proteins), []))
+
+
+def extended(heights, chain, dz=2.0):
+    """BB beads of an extended chain (3.3 A apart, 6.6 A two residues apart), tilted so it rises dz A a residue,
+    through the given heights in turn."""
+    dx = np.sqrt(3.3 ** 2 - dz ** 2)
+    pts = [(60.0, 0.0, heights[0])]
+    for z1 in heights[1:]:
+        while abs(z1 - pts[-1][2]) >= dz:
+            x, y, z = pts[-1]
+            pts.append((x + dx, y, z + np.sign(z1 - z) * dz))
+    n = len(pts)
+    return np.array(pts), ["BB"] * n, ["GLY"] * n, list(range(1, n + 1)), [chain] * n
+
+
+class TestMixedProteins(unittest.TestCase):
+
+    def test_domain_dipping_into_the_membrane_is_not_a_strand(self):
+        # A peripheral domain whose extended stretch reaches into the membrane from below without crossing it (the
+        # cytochrome subunit of a reaction centre, 5M7L) does not make a helical protein a barrel
+        protein = join(helix_bundle(n=3), extended([-60.0, -1.0, -60.0], "C"))
+        s, reasons, warning = side(protein)
+        self.assertTrue(reasons[0].startswith("helical"), reasons)
+        self.assertEqual(s, 1)
+        self.assertEqual(side(turned(protein))[0], -1)
+
+    def test_one_extended_crossing_among_helices(self):
+        # One irregular, strand-like crossing among many helical ones (9K3Q) leaves the protein helical
+        protein = join(helix_bundle(n=7), extended([-24.0, 24.0], "B"))
+        s, reasons, warning = side(protein)
+        self.assertTrue(reasons[0].startswith("helical"), reasons)
+        self.assertEqual(s, 1)
+
+    def test_barrel_with_one_helix_stays_a_barrel(self):
+        # Strand passes outnumbering helical ones keep the barrel rules (a barrel with a single-pass partner)
+        helix = helix_bundle(n=1, k_down=0, k_up=0, chain="H")
+        protein = join(barrel(), (helix[0] + [80.0, 0.0, 0.0], *helix[1:]))
+        s, reasons, warning = side(protein)
+        self.assertIn("1 beta-barrel chain end(s) leave the membrane towards -z, 0 towards +z", reasons)
+        self.assertEqual(s, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
