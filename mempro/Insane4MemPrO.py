@@ -272,12 +272,14 @@ lipidsa.update({	  #  1	2   3   4   5   6   7   8   9  10  11  12  13  14  15  1
 # KLA template: bead centres of the CHARMM36 Kdo2-lipid A in cg2at (fragments/.../KLA.pdb), mapped as in CCD2AT
 # (Ref_data/KLA_CG.txt): the Martini 3 Re-LPS mapping of Brandner et al., J. Chem. Theory Comput. 2024 (ct4c00374),
 # Table S1 for the sugars, phosphates and linkers, acyl chains split as the published 49-bead topology; virtual sites
-# at the centre of their ring. x/y are stored in 0.25 nm units; placement applies a 0.5 lateral scale so lipids fit
-# at 1.67 nm^2 with random rotations. z is stored in 0.3 nm units (-bd).
+# at the centre of their ring. The bead centres are kept at their true distances (superposed onto the earlier template
+# for its orientation and depth): x/y in 0.25 nm units like every template (scaled where all templates are centred),
+# z in 0.3 nm units (-bd). A narrower template puts beads of one KLA on top of each other (0.08 nm apart, against
+# 0.21 nm in the molecule) and the first minimisation cannot recover.
 moltype = "LPS"
-lipidsx[moltype] = (-0.04, -0.36, 0.36, 0.03, -0.98, 0.65, -0.27, -0.58, -0.59, -0.63, -0.67, 0.76, 1.15, 1.34, 1.55, -0.07, -0.39, -0.38, -0.31, -0.80, -0.21, -0.08, -0.25, 0.05, 0.22, 0.32, 0.42, -0.24, -0.18, -0.27, -0.26, -0.72, -0.51, -0.33, 0.49, 0.77, 1.08, -0.46, -0.79, -0.19, -0.40, -0.83, -1.12, 0.63, 0.73, 1.16, 0.93, 0.49, 0.78)
-lipidsy[moltype] = (-0.44, -0.98, -1.00, -0.73, -1.43, -1.02, -1.47, -1.34, -1.54, -1.55, -1.53, -1.06, -0.98, -1.01, -1.05, 0.27, 0.57, 0.78, 0.55, 1.50, 0.94, 0.04, 1.68, 2.38, 2.84, 3.10, 3.52, 1.43, 1.79, 2.22, 0.11, -0.23, -0.23, -0.20, 0.07, 0.19, 0.33, 0.46, 0.07, -0.17, 0.03, 0.97, -0.54, -0.19, 0.17, 0.21, 0.11, -0.73, 0.81)
-lipidsz[moltype] = (7.07, 6.39, 6.80, 6.84, 6.79, 5.92, 5.56, 4.67, 3.52, 2.03, 0.54, 4.95, 3.89, 2.42, 0.95, 6.82, 7.71, 6.76, 7.28, 6.70, 5.85, 5.83, 5.27, 5.32, 4.18, 2.94, 1.54, 4.25, 2.83, 1.21, 4.75, 4.08, 2.61, 0.92, 4.25, 2.81, 1.16, 8.73, 8.44, 8.92, 8.75, 8.86, 7.96, 9.20, 8.68, 9.37, 9.15, 8.87, 8.12)
+lipidsx[moltype] = (-0.05, -0.61, 0.45, -0.21, -1.43, 1.07, -0.69, -0.85, -0.84, -0.96, -1.05, 1.18, 1.56, 1.87, 2.19, -0.13, -0.77, -0.57, -0.16, -1.15, -0.51, 0.13, -0.28, 0.08, 0.27, 0.45, 0.56, -0.43, -0.28, -0.42, -0.29, -1.12, -0.77, -0.52, 0.71, 1.06, 1.51, -0.53, -1.00, -0.25, -0.31, -1.19, -1.66, 1.00, 0.95, 1.61, 1.69, 0.68, 0.99)
+lipidsy[moltype] = (-0.66, -1.32, -1.49, -1.41, -2.09, -1.69, -2.25, -2.11, -2.25, -2.31, -2.31, -1.63, -1.44, -1.54, -1.64, 0.35, 0.90, 1.07, 1.20, 2.09, 1.32, -0.09, 2.14, 3.33, 4.03, 4.28, 4.97, 1.95, 2.47, 3.09, 0.16, -0.40, -0.42, -0.39, -0.01, 0.17, 0.37, 0.64, -0.01, -0.30, -0.72, 1.34, -0.75, -0.41, 0.40, 0.22, 0.90, -1.07, 1.05)
+lipidsz[moltype] = (7.31, 6.36, 6.88, 7.39, 6.86, 5.86, 5.62, 4.72, 3.59, 2.11, 0.54, 5.02, 3.94, 2.47, 0.93, 6.88, 7.78, 6.81, 7.52, 6.75, 5.74, 5.86, 5.27, 5.40, 4.22, 2.95, 1.49, 4.29, 2.87, 1.17, 4.87, 4.17, 2.67, 0.90, 4.32, 2.86, 1.13, 8.96, 8.35, 8.92, 8.53, 8.90, 7.98, 9.42, 8.81, 9.42, 9.24, 8.93, 8.11)
 lipidsa.update({ "KLA":(moltype, "ZM1 ZM2 ZM3 VS1 PO1 ZM4 ZM5 CF C1F C2F C3F CE C1E C2E C3E GM1 GM2 GM3 VS2 PO2 GM4 GM5 CAB C1A C2A C3A C4A C1B C2B C3B CCD C1C C2C C3C C1D C2D C3D KR1 KR2 KR3 VS3 KS1 KS2 KR4 KR5 KR6 VS4 KS3 KS4")})
 
 
@@ -5162,12 +5164,11 @@ if lipL:
 				#+leaflet*(0.5+(i-min(az)))*options["-bd"].value
 
 				xx	   = list(zip( ax,ay ))
-				# KLA x/y are stored in 0.25 nm units and require a reduced lateral footprint
-				# to pack at the declared 1.67 nm^2 area per lipid (z retains 0.3 nm units).
-				lateral_scale = 0.5 if lipidsa[lipid][0] == "LPS" else 1.0
+				# No random kick for LPS: its beads are close-packed sugars, and a kick of each bead can put two of them
+				# on top of each other
 				lipid_kick = 0.0 if lipidsa[lipid][0] == "LPS" else kick
-				nx	   = [rcos*(lateral_scale*i)-rsin*(lateral_scale*j)+pos[0]+random.random()*lipid_kick for i,j in xx]
-				ny	   = [rsin*(lateral_scale*i)+rcos*(lateral_scale*j)+pos[1]+random.random()*lipid_kick for i,j in xx]
+				nx	   = [rcos*i-rsin*j+pos[0]+random.random()*lipid_kick for i,j in xx]
+				ny	   = [rsin*i+rcos*j+pos[1]+random.random()*lipid_kick for i,j in xx]
 
 				az	   = np.array([ leaflet*-2+pos[2]+leaflet*(0.5+(i-min(az)))*options["-bd"].value for i in az ])
 				if leaflet == 1:
@@ -5204,7 +5205,13 @@ if lipL:
 					# Increase the residue number by one
 					resi += 1
 					# Set the random rotation for this lipid
-					rangle   = 2*random.random()*math.pi
+					# LPS (KLA, 1.32 nm across) fills its 1.67 nm^2 square-grid site only when turned to the diagonal:
+					# random turns leave beads of neighbours on top of each other (~100 pairs < 0.15 nm per 12 x 10 nm
+					# leaflet), 45 +/- 10 degrees none
+					if lipidsa[lipid][0] == "LPS":
+						rangle   = math.pi/4+math.radians(10)*(2*random.random()-1)
+					else:
+						rangle   = 2*random.random()*math.pi
 					at,new_poses = build_lipid(lipid,pos_dir,leaflet,rangle)
 					if lipidsa[lipid][0].startswith("type_LT"):
 						at,new_poses = lta_overlaps.place(lipid,pos_dir,leaflet,rangle,at,new_poses)

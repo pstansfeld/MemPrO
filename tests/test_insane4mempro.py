@@ -288,8 +288,9 @@ class TestFlatFilling(unittest.TestCase):
         self.assertEqual(leaflet_counts(log), [(207, 207)])
 
     def test_square_grid_packs_evenly(self):
-        # The default square grid leaves (almost) no beads of neighbouring lipids closer than 0.40 nm in either leaflet
-        # of an outer membrane; concentric rings leave many, most in the KLA leaflet
+        # The default square grid leaves no beads of neighbouring lipids on top of each other (closer than 0.15 nm) in
+        # either leaflet of an outer membrane; concentric rings leave many, most in the KLA leaflet. Full-size KLA
+        # (1.32 nm across in a 1.67 nm^2 site) always touches its neighbours at 0.40 nm, which minimisation resolves
         def contacts(grid):
             args = ["-x", "12", "-y", "10", "-z", "12", "-u", "KLA", "-l", "POPE:7", "-l", "POPG:2", "-l", "CARD:1"]
             log, counts, gro = build(args + (["-grid", grid] if grid else []), ions=False)
@@ -303,17 +304,35 @@ class TestFlatFilling(unittest.TestCase):
             upper = np.array([r[5:10].strip() == "KLA" for r in rows])
             out = []
             for leaf in (upper, ~upper):
-                pairs = np.array(list(cKDTree(xyz[leaf], boxsize=box).query_pairs(0.40)))
+                pairs = np.array(list(cKDTree(xyz[leaf], boxsize=box).query_pairs(0.15)))
                 out.append(int((ids[leaf][pairs[:, 0]] != ids[leaf][pairs[:, 1]]).sum()) if len(pairs) else 0)
             return counts, out
         counts_square, square = contacts(None)
         counts_rings, rings = contacts("circular")
         lipids = ("KLA", "POPE", "POPG", "CARD")
         self.assertEqual([counts_square[k] for k in lipids], [counts_rings[k] for k in lipids])
-        # Lipids are placed with random rotations, so the square grid's few contacts vary between builds (0-7 seen);
-        # rings leave over a hundred in the KLA leaflet
-        self.assertLessEqual(max(square), 15)
-        self.assertGreater(rings[0], 5 * max(square[0], 1))
+        self.assertEqual(max(square), 0)
+        self.assertGreater(rings[0], 10)
+
+    def test_kla_keeps_its_shape(self):
+        # Every KLA keeps the bead spacing of the molecule: in the CHARMM36 Kdo2-lipid A the closest two real beads
+        # (GM1, GM3) are 0.21 nm apart. A template squeezed laterally (MemPrO 0.9.5) put them 0.08 nm apart, and no
+        # minimisation of the built system converged
+        log, counts, gro = build(["-x", "8", "-y", "8", "-z", "12", "-u", "KLA", "-l", "POPE"], ions=False)
+        with open(gro) as f:
+            lines = f.read().split("\n")
+        n = int(lines[1])
+        mols = {}
+        for r in lines[2:2 + n]:
+            if r[5:10].strip() == "KLA" and not r[10:15].strip().startswith("VS"):
+                mols.setdefault(int(r[:5]), []).append([float(r[20:28]), float(r[28:36]), float(r[36:44])])
+        self.assertEqual(len(mols), counts["KLA"])
+        for xyz in mols.values():
+            xyz = np.array(xyz)
+            d = np.linalg.norm(xyz[:, None] - xyz[None], axis=-1)[np.triu_indices(len(xyz), 1)]
+            self.assertGreater(d.min(), 0.18)
+            lateral = np.sqrt(np.ptp(xyz[:, 0]) * np.ptp(xyz[:, 1]))
+            self.assertGreater(lateral, 1.0)   # 1.32 nm in the molecule; 0.5 nm when squeezed
 
     def test_explicit_area(self):
         log, counts, _ = build(["-x", "10", "-y", "10", "-z", "10", "-l", "POPE", "-a", "0.7"])
