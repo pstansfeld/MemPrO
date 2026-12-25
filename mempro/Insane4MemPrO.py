@@ -5390,7 +5390,7 @@ if solv:
 			for pos in zpslice[:,:2]:
 				px = int((pos[0]/pbcx)*nx)
 				py = int((pos[1]/pbcy)*ny)
-				water_layer[px,py] = 1
+				water_layer[px%nx,py%ny] = 1	# the box is periodic: beads can lie past its edge
 			
 			filled_water = flood_fill(water_layer,False)+water_layer
 			
