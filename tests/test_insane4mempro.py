@@ -87,6 +87,34 @@ class TestDeformation(unittest.TestCase):
                 self.assertAlmostEqual(rise, 0.45, delta=0.1, msg=grid)
 
 
+class TestSolventAtBoxEdge(unittest.TestCase):
+    def test_protein_past_the_box_edge(self):
+        # A column in the membrane with an arm above it that reaches past the box edge: marking the arm on the solvent
+        # grid gave "IndexError: index 25 is out of bounds". Its cells wrap round, as for the other beads.
+        for axis in (0, 1):
+            points = [(x, y, z) for x in (-0.5, 0, 0.5) for y in (-0.5, 0, 0.5) for z in np.arange(-3, 3.1, 0.4)]
+            arm = [[0.4 * i, 0.0, 2.8] for i in range(15)]
+            points += [tuple(p) if axis == 0 else (p[1], p[0], p[2]) for p in arm]
+            tmp = tempfile.mkdtemp(prefix="insane_edge_")
+            TMP_DIRS.append(tmp)
+            with open(os.path.join(tmp, "prot.pdb"), "w") as f:
+                for i, (x, y, z) in enumerate(points):
+                    f.write("ATOM  %5d  BB  LEU A%4d    %8.3f%8.3f%8.3f  1.00  0.00\n" % (i + 1, i + 1, 10 * x, 10 * y, 10 * z))
+                f.write("END\n")
+            out = subprocess.run([sys.executable, INSANE, "-f", "prot.pdb", "-x", "10", "-y", "10", "-z", "10", "-l", "POPE",
+                                  "-sol", "W", "-o", "sys.gro", "-p", "topol.top"], cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, (out.stdout + out.stderr)[-2000:])
+            with open(os.path.join(tmp, "sys.gro")) as f:
+                rows = f.read().strip().split("\n")[2:]
+            box = np.array([float(v) for v in rows[-1].split()[:3]])
+            xyz = {n: np.array([[float(r[20:28]), float(r[28:36]), float(r[36:44])] for r in rows[:-1] if r[10:15].strip() == n])
+                   for n in ("BB", "W")}
+            self.assertTrue(np.any(xyz["BB"][:, axis] >= box[axis]))        # the case tested
+            gap = xyz["W"][:, None, :] - xyz["BB"][None, :, :]
+            gap -= box * np.round(gap / box)
+            self.assertGreater(np.linalg.norm(gap, axis=2).min(), 0.1)      # no water on the arm, either side of the edge
+
+
 def write_deformation(folder, bump, zch=0.0, centre=None):
     """A synthetic MemPrOD Membrane_Data folder: the midplane raised by bump (A) in a Gaussian at the centre, constant
     thickness, the membrane moved by zch (A); centre (A) marks MemPrOD -dm output for one membrane of two."""
