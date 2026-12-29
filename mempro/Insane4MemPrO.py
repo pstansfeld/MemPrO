@@ -5088,6 +5088,8 @@ if lipL:
 				if r["lipids"][name] is not False:
 					continue
 				m = r["masks"][name][::2,::2]
+				if not m.any(): #a region too small for the coarser grid has no room for a lipid either
+					continue
 				half = np.broadcast_to(np.asarray(half,dtype=float),(nx,ny))[::2,::2][m]
 				for k in np.linspace(0,1,int(np.ceil((half.mean()+FP_HEAD)/0.25))+1):
 					new = np.column_stack([gx[::2,::2][m],gy[::2,::2][m],mid[::2,::2][m]+sgn*k*(half+FP_HEAD)])
