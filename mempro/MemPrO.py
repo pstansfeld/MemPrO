@@ -1669,9 +1669,10 @@ class MemBrain:
 		minima = np.zeros((5*n,4))
 		self.rank_turns,self.rank_shapes = [],[]
 		for i,s in enumerate(ranks):
-			#The direction in the protein that is along the normal, as the angles MemPrO keeps
+			#The angles MemPrO keeps, which bring the direction in the protein that is along the normal onto z
+			#(position_point); the rest of the pose is a turn about z
 			zdir = s["rot"][2]
-			minima[i] = np.asarray(self.normalise_pos(jnp.asarray(np.concatenate([[0,10*s["fit"][3]],zdir,[0,-1]]))))
+			minima[i] = [0,10*s["fit"][3],np.arctan2(zdir[0],zdir[1])%(2*np.pi),np.arccos(np.clip(zdir[2],-1,1))]
 			kept = np.asarray(position_point_jit(0,minima[i,2],minima[i,3],jnp.eye(3))).T
 			self.rank_turns.append(s["rot"]@kept.T)
 			self.rank_shapes.append(0.01*s["fit"][4:])
@@ -2832,10 +2833,10 @@ class MemBrain:
 		mem_structure_om = jnp.array([meml,meml+h1_w,meml+h2_w+h1_w,meml+h2_w+h1_w+h3_w,meml+h2_w+h1_w+h3_w+l_w,meml+h2_w+h1_w+2*h3_w+l_w,meml+2*h2_w+h1_w+2*h3_w+l_w,meml+2*h2_w+2*h1_w+2*h3_w+l_w])
 		
 		if(self.rank_shapes is not None):
+			_,depth,ang1,ang2 = np.asarray(min_poses[ind])
 			turn = np.asarray(self.rank_turns[ind])
-			place = lambda poses,depth: position_pointv2_jit(depth,zdir,xydir,poses)@turn.T
-			spheres = jnp.stack([place(s,0.0) for s in self.p_spheres])
-			return 100.0*self.shape_pots(place(self.p_surface_poses,min_poses[ind][1]),spheres,*self.rank_shapes[ind],1)[:self.n_surf]
+			poses = position_point_jit(depth,ang1,ang2,self.p_surface_poses)@turn.T
+			return 100.0*self.shape_pots(poses,rotate_spheres(0,ang1,ang2,self.p_spheres)@turn.T,*self.rank_shapes[ind],1)[:self.n_surf]
 		return self.calc_pot_per_bead(position,mem_structure_im,mem_structure_om)[:self.n_surf]
 	
 	
