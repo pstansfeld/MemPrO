@@ -1603,6 +1603,7 @@ class MemBrain:
 			for w in starts[:number]:
 				found.append(fitted([0,0,0,w[4],w[3],w[3]],rots[w[2]],kind))
 			return sorted(found,key=lambda s: -value(s["well"][2],s["pot"]))
+		score = lambda s: 0.8*s["well"][2]-s["pot"]
 		spheres = best("sphere",wells,8)
 		flats = best("flat",[w for w in wells if w[3] == 0],5)
 		sphere = spheres[0]
@@ -1614,6 +1615,12 @@ class MemBrain:
 		off = None
 		if(axis is not None):
 			off = lambda s: float(np.degrees(np.arccos(min(1.0,abs(np.dot(s["rot"]@np.asarray(axis),up))))))
+			#A symmetric protein's axis is along the normal or, for a twofold (an antiparallel dimer), in the membrane. A flat
+			#pose that tilts it puts one subunit in the membrane and leaves another out, as happens where the subunits are
+			#at an angle to each other. It does not stand against a curved pose that keeps the symmetry and is no worse
+			keeps = lambda s: off(s) < 15 or (order == 2 and off(s) > 75)
+			if(keeps(sphere) and not keeps(flat) and score(sphere) > score(flat)):
+				flat = here
 		equal = order is not None and order > 2 and off(sphere) < 10
 		two = None
 		if(shape == "two" or (shape == "auto" and not equal)):
@@ -1634,10 +1641,7 @@ class MemBrain:
 				two["rot"] = np.array([[0.0,1.0,0.0],[-1.0,0.0,0.0],[0.0,0.0,1.0]])@two["rot"]
 				two["fit"][4:] = two["fit"][4:][::-1]
 		
-		#More curvature has to lower the potential and deepen the well, both by the margin
-		def better(a,b):
-			margin = max(SHAPE_MARGIN,SHAPE_FRACTION*max(b["well"][2],0))
-			return b["pot"]-a["pot"] > margin and a["well"][2]-b["well"][2] > margin
+		better = lambda a,b: score(a)-score(b) > max(SHAPE_MARGIN,SHAPE_FRACTION*b["well"][2])
 		if(shape == "sphere"):
 			chosen = sphere
 		elif(shape == "two"):
@@ -3521,10 +3525,12 @@ def _position_point(in_depth,ang1,ang2,poses):
 #A function for positioning a set of points (in a smoother manner as this is better for minimisation)
 #The tightest curvature a membrane is fitted with, a radius of 57 A: MemPrOD needs over 55 A
 MAX_CURVATURE = 0.0175
-#How much lower the potential, and deeper the well, has to be for a more curved shape: the larger of these, the second
-#being a fraction of the simpler shape's well
-SHAPE_MARGIN = 10.0
-SHAPE_FRACTION = 0.05
+#How much better a more curved shape has to score (0.8 of the well's depth less the potential, which is how MemPrO's
+#re-ranking weighs the two): the larger of these, the second being a fraction of the simpler shape's well. Proteins that
+#are in flat membranes gain up to about 50, or a fifth of the well, from curvature that MemPrOD's deformations also give
+#(OmpF, TMEM16, CLC); an ATP synthase dimer or Piezo gains 200 to 1000
+SHAPE_MARGIN = 75.0
+SHAPE_FRACTION = 0.25
 
 #Rotation matrix that turns a direction onto z
 def turn_to_z(direc):
