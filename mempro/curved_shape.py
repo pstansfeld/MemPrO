@@ -89,7 +89,7 @@ def _patch_height(x, y, kx, ky, slope=MAX_SLOPE):
     sy = ky * y / rho
     ok &= np.abs(sy) < 0.999
     cy = np.sqrt(1 - np.clip(sy, -0.999, 0.999) ** 2)
-    z = h * cy - ky * y * y / rho / (1 + cy)
+    z = h * cy - ky * (y / rho) ** 2 / (1 + cy)
     return z, ok & (cx * cy >= np.cos(np.radians(slope)))
 
 
