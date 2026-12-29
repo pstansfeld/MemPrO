@@ -8,7 +8,7 @@ from mempro.MemPrO import PDB_helper, detect_symmetry_axis
 
 
 class TestSymmetryAxis(unittest.TestCase):
-    def write_cyclic_assembly(self, order, distort=False):
+    def write_cyclic_assembly(self, order, distort=False, renumber=False):
         rng = np.random.default_rng(42)
         points = rng.normal(size=(40, 3))*5
         path = tempfile.NamedTemporaryFile(mode="w",suffix=".pdb",delete=False)
@@ -19,10 +19,12 @@ class TestSymmetryAxis(unittest.TestCase):
             chain_points = points@rot.T
             if distort and chain_index:
                 chain_points += rng.normal(scale=5,size=chain_points.shape)
-            for resid,point in enumerate(chain_points,1):
+            names = np.random.default_rng(1).choice(["ALA","LEU","GLY","SER","LYS"],size=40)
+            first = chain_index if renumber else 0
+            for resid,(name,point) in enumerate(list(zip(names,chain_points))[first:],1):
                 serial += 1
-                path.write("ATOM  %5d  CA  ALA %1s%4d    %8.3f%8.3f%8.3f  1.00 20.00           C\n"
-                    %(serial,chr(ord("A")+chain_index),resid,*point))
+                path.write("ATOM  %5d  CA  %3s %1s%4d    %8.3f%8.3f%8.3f  1.00 20.00           C\n"
+                    %(serial,name,chr(ord("A")+chain_index),resid,*point))
         path.close()
         return path.name
 
@@ -35,6 +37,16 @@ class TestSymmetryAxis(unittest.TestCase):
         self.assertEqual(order,4)
         self.assertAlmostEqual(abs(axis[2]),1.0,places=6)
         self.assertLess(rmsd,1e-5)
+
+    def test_matches_chains_that_start_at_different_residues(self):
+        path = self.write_cyclic_assembly(3,renumber=True)
+        try:
+            axis,order,rmsd = detect_symmetry_axis(path)
+        finally:
+            os.unlink(path)
+        self.assertEqual(order,3)
+        self.assertAlmostEqual(abs(axis[2]),1.0,places=6)
+        self.assertLess(rmsd,0.01)
 
     def test_rejects_chains_without_cyclic_symmetry(self):
         path = self.write_cyclic_assembly(3,distort=True)

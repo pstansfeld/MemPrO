@@ -4207,6 +4207,7 @@ def write_streamlined(work_dir,out_dir):
 	print("Best orientation written to "+out_dir+"oriented.pdb")
 
 def detect_symmetry_axis(path):
+	from difflib import SequenceMatcher
 	from itertools import combinations
 
 	chains = {}
@@ -4234,15 +4235,26 @@ def detect_symmetry_axis(path):
 	if len(points) < 2:
 		raise ValueError("need at least two protein chains with 20 or more matching CA or BB positions to detect symmetry")
 
+	#Matching residues of two chains: by number or, where the numbers disagree (chains renumbered from 1 that start at
+	#different residues), by aligning their sequences
+	def matching(a,b):
+		enough = lambda pairs: len(pairs) >= 20 and len(pairs)/min(len(points[a]),len(points[b])) >= 0.75
+		pairs = [(key,key) for key in points[a].keys() & points[b].keys()
+			if points[a][key][0] == points[b][key][0]]
+		if not enough(pairs):
+			keys = list(points[a]),list(points[b])
+			blocks = SequenceMatcher(None,*([points[c][key][0] for key in ks] for c,ks in zip((a,b),keys)),autojunk=False).get_matching_blocks()
+			pairs = [(keys[0][m.a+i],keys[1][m.b+i]) for m in blocks if m.size >= 5 for i in range(m.size)]
+		return pairs if enough(pairs) else None
+
 	fits = {}
 	names = list(points)
 	for a,b in combinations(names,2):
-		common = [key for key in points[a].keys() & points[b].keys()
-			if points[a][key][0] == points[b][key][0]]
-		if len(common) < 20 or len(common)/min(len(points[a]),len(points[b])) < 0.75:
+		common = matching(a,b)
+		if common is None:
 			continue
-		p = np.array([points[a][key][1] for key in common])
-		q = np.array([points[b][key][1] for key in common])
+		p = np.array([points[a][key][1] for key,_ in common])
+		q = np.array([points[b][key][1] for _,key in common])
 		pc,qc = p.mean(axis=0),q.mean(axis=0)
 		u,_,vt = np.linalg.svd((p-pc).T@(q-qc))
 		rot = u@np.diag([1.0,1.0,np.linalg.det(u@vt)])@vt
