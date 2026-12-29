@@ -2886,7 +2886,6 @@ class MemBrain:
 			infos = open(os.path.join(rank_dir,"info_rank_"+str(i+1)+".txt"),"w")
 			infos.write("Iter-Membrane distance (for -dm only): "+str(form(2*min_zdist[i]))+" A \n")
 			infos.write("Potential Energy (rel): "+str(form(min_pots[i]))+"\n")
-			infos.write("Global curvature (-c): "+str(form(min_curvs[i]))+" A^-1 \n")
 			infos.write("(Inner) Membrane Thickness: "+str(form(10+self.new_memt_im[i]))+" A \n")
 			infos.write("Outer Membrane Thickness (for -dm only): "+str(form(10+self.new_memt_om[i]))+" A \n")
 			infos.write("Re-rank Pots (for not -dm only): "+str(form(self.re_rank_pots[i]))+"\n")
@@ -2919,6 +2918,8 @@ class MemBrain:
 				rank_flip,uni_note = uniprot_side.choose(uni,i+1,uni_meta,orient_poses,rank_flip*flip,flip)
 				side_note += " (initial)\n"+uni_note
 			self.rank_flips.append(rank_flip)
+			#As the structure is written: turning the protein over turns a dome into a bowl
+			infos.write("Global curvature (-c): %.6f A^-1 \n"%(rank_flip*min_curvs[i]+0.0))
 			infos.write("Sidedness (-side): "+side_note+"\n")
 			ranks.write(str(i+1)+"\t "+str(form(min_pots[i]))+"\t"+str(form(min_hits[i]))+"\t"+str(form(self.re_rank_pots[i]))+"\t"+str(form(self.re_rank_disses[i]))+"\t"+str(form(self.re_rank_vals[i]))+"\n")#+"\t"+str(pm)+"\t"+str(mm)+"\n")
 			new_file = open(os.path.join(rank_dir,"oriented_rank_"+str(i+1)+".pdb"),"w")
