@@ -1597,7 +1597,7 @@ class MemBrain:
 		
 		top = 0.0
 		#The value MemPrO re-ranks its minima by: deep wells first, then low potentials
-		value = lambda well,pot: (0.8*well+top)**2+(min(pot,top)-top)**2
+		value = lambda well,pot: (0.8*min(well,DEEP_WELL)+top)**2+(min(pot,top)-top)**2
 		tilt = not self.symmetry_constraint
 		
 		def fitted(fit,rot,kind):
@@ -1618,7 +1618,7 @@ class MemBrain:
 			#if none of these is in the membrane
 			right = [keeps(s) and s["well"][2] > 0 and spans(s["fit"],s["rot"]) for s in found]
 			return [s for s,r in zip(found,right) if r]+[s for s,r in zip(found,right) if not r]
-		score = lambda s: 0.8*s["well"][2]-s["pot"]
+		score = lambda s: 0.8*min(s["well"][2],DEEP_WELL)-s["pot"]
 		off = None
 		if(axis is not None):
 			off = lambda s: float(np.degrees(np.arccos(min(1.0,abs(np.dot(s["rot"]@np.asarray(axis),up))))))
@@ -3576,6 +3576,9 @@ SHAPE_MARGIN = 75.0
 POTENTIAL_MARGIN = 50.0
 #A symmetry axis counts for the membrane's shape and the protein's tilt if it relates over this fraction of the protein
 SHARED_SYMMETRY = 0.5
+#A well deeper than this says no more about a pose: a large soluble domain deepens it to over 1000 wherever the membrane
+#would have to pass over it, which would hide poses with a much lower potential
+DEEP_WELL = 300.0
 #A protein with a potential below this in a flat membrane is not tried in a curved one (-cs auto)
 FLAT_POTENTIAL = -15.0
 
