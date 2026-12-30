@@ -7,6 +7,7 @@ from jax import config
 import jax
 import numpy as np
 import matplotlib.pyplot as plt
+from scipy.optimize import minimize as scipy_minimize
 import time
 from enum import Enum
 from functools import partial, lru_cache
@@ -1033,6 +1034,10 @@ class MemBrain:
 		self.re_rank_disses = 0
 		self.new_memt_im = 0
 		self.new_memt_om = 0
+		#Set by fit_shapes (-c): each rank's curvatures along x and y (1/A) and the turn about z that puts them there
+		self.rank_shapes = None
+		self.rank_turns = None
+		self.shape_note = None
 
 		self.set_padded_surface()
 
@@ -1459,6 +1464,293 @@ class MemBrain:
 		mem_pot = self.p_weights*jax.vmap(self.calc_pot_at_z_jit,in_axes=(0,None,0,0,None,None,None))(tester_poses,zdist,test_spheres,self.p_bead_types,curv,mem_structure_im,mem_structure_om)
 		return charge_pot+mem_pot
 		
+	#The same for beads and free directions already in place, about a membrane with a curvature along x and one along y
+	#(membrane_height). With the two equal it is bead_pots for that curvature. The charge of the head groups is summed
+	#over a patch 11 A across, which is given the mean of the two curvatures
+	def shape_pots(self,poses,spheres,curv_x,curv_y,c_scal):
+		mem_im,mem_om = self.mem_structure_im,self.mem_structure_om
+		mean_curv = (curv_x+curv_y)/2
+		mean_curv = jnp.where(jnp.abs(mean_curv) < 2e-6,2e-6,mean_curv)
+		charge_pot = jax.vmap(self.new_charge,in_axes=(0,None,None,0,None,None,None))(membrane_height(poses,curv_x,curv_y),0.0,mean_curv,self.p_bead_types,mem_im,mem_om,c_scal)
+		b_vals = self.p_dir_bvals[:spheres.shape[1]]
+		dmsj_v = jax.vmap(self.dmsj,in_axes=(0,None,None,None,None,None))
+		def bead(pos,ball,bead_type):
+			pots = b_vals*dmsj_v(membrane_height(ball+pos,curv_x,curv_y),0.0,2,bead_type,mem_im,mem_om)
+			used = jnp.sum(ball*ball,axis=1) >= 1e-10
+			return jnp.sum(jnp.where(used,pots,0.0))/(jnp.sum(used)+1e-5)
+		return self.p_weights*(charge_pot+jax.vmap(bead)(poses,spheres,self.p_bead_types))
+	
+	#Potential for a fit of the membrane's shape. fit holds the change from the pose rot: small turns about x, y and z
+	#(in units of 0.1 rad), the depth (10 A) and the curvatures along x and y (0.01 1/A)
+	def shape_pot(self,fit,rot,poses,spheres):
+		turn = rotation_of(0.1*fit[:3])@rot
+		poses = poses@turn.T-jnp.array([0.0,0.0,10.0])*fit[3]
+		return jnp.sum(self.shape_pots(poses,spheres@turn.T,0.01*fit[4],0.01*fit[5],1))
+
+	@jax.jit
+	def shape_pot_grad(self,fit,rot):
+		return jax.value_and_grad(self.shape_pot)(fit,rot,self.p_surface_poses,self.p_spheres)
+	
+	@partial(jax.pmap,in_axes=(None,0,0))
+	def shape_pot_p(self,fits,rots):
+		return jax.lax.map(lambda x: self.shape_pot(x[0],x[1],self.p_surface_poses,self.p_spheres),(fits,rots))
+
+	#Potentials for many shapes and poses, shared between the devices
+	def shape_pot_many(self,fits,rots):
+		fits,rots = np.asarray(fits,dtype=float),np.asarray(rots,dtype=float)
+		each = 32
+		size = no_cpu*each
+		pots = []
+		for i in range(0,len(fits),size):
+			f,r = fits[i:i+size],rots[i:i+size]
+			fill = np.minimum(np.arange(size),len(f)-1)
+			res = self.shape_pot_p(jnp.asarray(f[fill].reshape(no_cpu,each,6)),jnp.asarray(r[fill].reshape(no_cpu,each,3,3)))
+			pots.append(np.asarray(res).reshape(-1)[:len(f)])
+		return np.concatenate(pots)
+
+	#The nearest minimum of the potential for a kind of shape ("flat", "sphere" or "two" curvatures), from a start.
+	#Returns the potential and the fit
+	def shape_minimum(self,fit,rot,kind,tilt=True):
+		free = [3]+([0,1] if tilt else [])+([2] if kind == "two" else [])
+		fit = np.array(fit,dtype=float)
+		def full(p):
+			f = fit.copy()
+			f[free] = p[:len(free)]
+			f[4:] = 0.0 if kind == "flat" else p[len(free):]
+			return f
+		def fun(p):
+			pot,grad = self.shape_pot_grad(jnp.asarray(full(p)),jnp.asarray(rot))
+			grad = np.nan_to_num(np.asarray(grad,dtype=float))
+			curv = {"flat":[],"sphere":[grad[4]+grad[5]],"two":grad[4:]}[kind]
+			return float(pot),np.concatenate([grad[free],curv])
+		curv = {"flat":[],"sphere":[np.mean(fit[4:])],"two":fit[4:]}[kind]
+		start = np.concatenate([fit[free],np.clip(curv,-100*MAX_CURVATURE,100*MAX_CURVATURE)])
+		#Within 30 A and 45 degrees of the start, so that a fit stays in its own well
+		bounds = [(v-(3 if n == 3 else 8),v+(3 if n == 3 else 8)) for n,v in zip(free,fit[free])]+[(-100*MAX_CURVATURE,100*MAX_CURVATURE)]*len(curv)
+		res = scipy_minimize(fun,start,jac=True,method="L-BFGS-B",bounds=bounds,options={"maxiter":100,"ftol":1e-7})
+		return float(res.fun),full(res.x)
+
+	#Potential against depth for a pose and shape: the depths, the potentials and how deep the well at the pose is, the
+	#lower of the barriers on its two sides (as approx_minima_depth has it)
+	def shape_well(self,fit,rot):
+		turn = np.asarray(rotation_of(jnp.asarray(0.1*fit[:3])))@rot
+		z = (np.asarray(self.p_surface_poses)[:self.n_surf]@turn.T)[:,2]
+		reach = self.memt_tails/2+20
+		depths = np.sort(np.append(np.linspace(z.min()-reach,z.max()+reach,150),10*fit[3]))
+		at = int(np.argmin(np.abs(depths-10*fit[3])))
+		fits = np.repeat(np.concatenate([np.zeros(4),fit[4:]])[None],len(depths),axis=0)
+		fits[:,3] = depths/10
+		pots = self.shape_pot_many(fits,np.repeat(turn[None],len(depths),axis=0))
+		return depths,pots,min(np.max(pots[:at+1]),np.max(pots[at:]))-pots[at]
+
+	#The membrane's shape (-c). Every start of the main search is flat, and a curved membrane's best pose need not be near a
+	#flat one's. So the potential is mapped over tilt, depth and curvature (a sphere's), the deepest wells are fitted, and
+	#flat, sphere and two curvatures are compared in the best of them. The starting tilts are spread over the sphere, with
+	#the main search's minima and, if the protein has one, its symmetry axis.
+	#Symmetry says what the shape can be. About an axis along the normal with three or more subunits no direction in the
+	#membrane differs from another, so both curvatures are the same: a sphere (or flat). A twofold axis allows any two.
+	#shape is auto, sphere or two. auto takes the simplest shape that nothing more complex beats by a clear margin
+	def fit_shapes(self,shape,orient_dir,axis=None,order=None):
+		lean = self.lean()
+		points = np.asarray(self.p_surface_poses)[:self.n_surf]
+		reach = self.memt_tails/2+20
+		up = np.array([0.0,0.0,1.0])
+		axes = []
+		if(axis is not None):
+			axes.append(np.asarray(axis,dtype=float))
+		if(self.symmetry_constraint):
+			axes = [up]
+		else:
+			n = int(np.asarray(self.minima).shape[0]//5)
+			for m in np.asarray(self.minima)[:min(n,8)]:
+				axes.append(np.asarray(position_point_jit(0,m[2],m[3],jnp.eye(3))).T[2])
+			i = np.arange(36)+0.5
+			z = i/36
+			ang = np.pi*(1+np.sqrt(5))*i
+			axes += list(np.stack([np.sqrt(1-z*z)*np.cos(ang),np.sqrt(1-z*z)*np.sin(ang),z],axis=1))
+		rots = [turn_to_z(a) for a in axes]
+		#A protein can be shut inside a small sphere without being in the membrane at all: it then has a deep well, as any way
+		#out crosses the membrane. So a curved membrane has to be spanned, with beads in its core and past it on both sides
+		beads = np.asarray(self.all_poses)
+		def spans(fit,rot):
+			turn = np.asarray(rotation_of(jnp.asarray(0.1*np.asarray(fit[:3],dtype=float))))@rot
+			poses = beads@turn.T-np.array([0,0,10*fit[3]])
+			h = np.asarray(membrane_height(poses,0.01*fit[4],0.01*fit[5]))
+			return np.sum(np.abs(h) < 10) >= 20 and np.sum(h > 14) >= 10 and np.sum(h < -14) >= 10
+		#The positions in the membrane along each axis, for each curvature
+		def wells_of(curvs):
+			fits,turns,where,wells = [],[],[],[]
+			for i,rot in enumerate(rots):
+				z = points@rot[2]
+				depths = np.arange(z.min()-reach,z.max()+reach+4,4.0)
+				for c in curvs:
+					where.append((i,c,len(fits),len(depths)))
+					fits += [[0,0,0,d/10,c,c] for d in depths]
+					turns += [rot]*len(depths)
+			pots = lean.shape_pot_many(fits,turns)
+			for i,c,start,num in where:
+				p = pots[start:start+num]
+				for j in range(1,num-1):
+					if(p[j] <= p[j-1] and p[j] < p[j+1]):
+						wells.append((min(np.max(p[:j+1]),np.max(p[j:]))-p[j],p[j],i,c,fits[start+j][3]))
+			return [w for w in wells if w[3] == 0 or spans([0,0,0,w[4],w[3],w[3]],rots[w[2]])]
+		
+		top = 0.0
+		#The value MemPrO re-ranks its minima by: deep wells first, then low potentials
+		value = lambda well,pot: (0.8*min(well,DEEP_WELL)+top)**2+(min(pot,top)-top)**2
+		tilt = not self.symmetry_constraint
+		
+		def fitted(fit,rot,kind):
+			pot,fit = lean.shape_minimum(fit,rot,kind,tilt)
+			turn = np.asarray(rotation_of(jnp.asarray(0.1*fit[:3])))@rot
+			well = lean.shape_well(fit,rot)
+			if(np.any(fit[4:] != 0) and not spans(fit,rot)):
+				well = well[:2]+(0.0,)
+			return {"kind":kind,"pot":pot,"fit":np.concatenate([np.zeros(3),fit[3:]]),"rot":turn,"well":well}
+		
+		def best(kind,starts,number):
+			#Always from the poses with the symmetry axis along the normal too
+			starts = starts[:number]+([w for w in starts[number:] if w[2] == 0][:2] if axis is not None else [])
+			found = sorted([fitted([0,0,0,w[4],w[3],w[3]],rots[w[2]],kind) for w in starts],key=lambda s: -value(s["well"][2],s["pot"]))
+			if(axis is None):
+				return found
+			#A symmetric protein sits with its axis along the normal or, for a twofold, in the membrane: other poses only count
+			#if none of these is in the membrane
+			right = [keeps(s) and s["well"][2] > 0 and spans(s["fit"],s["rot"]) for s in found]
+			return [s for s,r in zip(found,right) if r]+[s for s,r in zip(found,right) if not r]
+		score = lambda s: 0.8*min(s["well"][2],DEEP_WELL)-s["pot"]
+		off = None
+		if(axis is not None):
+			off = lambda s: float(np.degrees(np.arccos(min(1.0,abs(np.dot(s["rot"]@np.asarray(axis),up))))))
+			#A symmetric protein's axis is along the normal or, for a twofold (an antiparallel dimer), in the membrane. A flat
+			#pose that tilts it puts one subunit in the membrane and leaves another out, as happens where the subunits are
+			#at an angle to each other. It does not stand against a curved pose that keeps the symmetry and is no worse
+			keeps = lambda s: off(s) < 15 or (order == 2 and off(s) > 75)
+		
+		#A protein that sits well in a flat membrane needs no curved one: its potential there is clearly below 0, it crosses the
+		#membrane and its symmetry axis is where it should be. Only the others are fitted with curved membranes
+		spheres,flats,sphere,two = [],[],None,None
+		equal = order is not None and order > 2
+		settled = False
+		if(shape == "auto"):
+			wells = wells_of([0.0])
+			if(len(wells) != 0):
+				top = max(w[1] for w in wells)
+				wells.sort(key=lambda w: -value(w[0],w[1]))
+				flats = best("flat",wells,5)
+				flat = flats[0]
+				settled = flat["pot"] < FLAT_POTENTIAL and spans(flat["fit"],flat["rot"]) and (axis is None or keeps(flat))
+		if(not settled):
+			wells = wells_of(np.arange(-3,4)*0.4)
+			if(len(wells) == 0):
+				raise SystemExit("ERROR: -c found no position of the protein in a membrane.")
+			top = max(w[1] for w in wells)
+			wells.sort(key=lambda w: -value(w[0],w[1]))
+			spheres = best("sphere",wells,8)
+			flats = best("flat",[w for w in wells if w[3] == 0],5)
+			sphere = spheres[0]
+		
+			#A flat membrane in the sphere's own pose too, as its best pose elsewhere may be another way round
+			here = fitted(sphere["fit"]*np.array([1,1,1,1,0,0]),sphere["rot"],"flat")
+			flat = max([flats[0],here],key=lambda s: value(s["well"][2],s["pot"])) if len(flats) != 0 else here
+		
+			if(axis is not None):
+				if(keeps(sphere) and not keeps(flat) and score(sphere) > score(flat)):
+					flat = here
+			equal = order is not None and order > 2 and off(sphere) < 10
+			two = None
+			if(shape == "two" or (shape == "auto" and not equal)):
+				starts,turns = [],[]
+				for s in (sphere,flat):
+					c = np.mean(s["fit"][4:])
+					pairs = [(2*c,0),(1.5*c,0.5*c),(1.25*c,0.75*c),(c,0)] if abs(c) > 0.1 else [(0.6,0),(-0.6,0),(0.5,-0.5)]
+					for ang in np.arange(8)*np.pi/8:
+						turn = np.asarray(rotation_of(jnp.array([0.0,0.0,ang])))@s["rot"]
+						for a,b in pairs:
+							for d in (-0.6,0.0,0.6):
+								starts.append([0,0,0,s["fit"][3]+d,a,b])
+								turns.append(turn)
+				order_of = np.argsort(lean.shape_pot_many(starts,turns))[:6]
+				two = max((fitted(starts[j],turns[j],"two") for j in order_of),key=lambda s: value(s["well"][2],s["pot"]))
+				#The stronger curvature is along x
+				if(abs(two["fit"][5]) > abs(two["fit"][4])):
+					two["rot"] = np.array([[0.0,1.0,0.0],[-1.0,0.0,0.0],[0.0,0.0,1.0]])@two["rot"]
+					two["fit"][4:] = two["fit"][4:][::-1]
+		
+		#Both have to improve: the well of a protein with a large soluble domain deepens in any small sphere, as the domain
+		#would have to cross the membrane to leave. A fit that ends at the tightest curvature allowed is not one
+		better = lambda a,b: b["pot"]-a["pot"]+np.clip(0.8*(a["well"][2]-b["well"][2]),-WELL_GAIN,WELL_GAIN) > SHAPE_MARGIN and b["pot"]-a["pot"] > POTENTIAL_MARGIN and np.max(np.abs(a["fit"][4:])) < 98*MAX_CURVATURE
+		if(settled):
+			chosen = flat
+		elif(shape == "sphere"):
+			chosen = sphere
+		elif(shape == "two"):
+			chosen = two
+		else:
+			chosen = sphere if better(sphere,flat) else flat
+			if(two is not None and better(two,chosen)):
+				chosen = two
+		self.shapes = {"flat":flat,"sphere":sphere,"two":two,"chosen":chosen}
+		
+		words = {"flat":"flat","sphere":"sphere","two":"two curvatures"}
+		note = words[chosen["kind"]]+" (-cs "+shape+"). Potential and well depth: "
+		note += ", ".join(words[k]+" %.1f and %.1f"%(s["pot"],s["well"][2]) for k,s in (("flat",flat),("sphere",sphere),("two",two)) if s is not None)
+		if(axis is None):
+			note += ". No symmetry axis found"
+		else:
+			note += ". C%d axis %.0f degrees from the membrane normal"%(order,off(chosen))
+			if(equal and shape == "auto" and not settled):
+				note += ", so the curvature is the same in every direction"
+		if(settled):
+			note += ". No curved membrane was tried, as the protein crosses the flat one with a potential below %.0f"%FLAT_POTENTIAL
+		self.shape_note = note
+		print("Membrane shape: "+note)
+		
+		#The ranks: the chosen one, then the other wells the fits found in another pose
+		ranks = [chosen]
+		for s in sorted(spheres+flats,key=lambda s: -value(s["well"][2],s["pot"])):
+			if(all(abs(np.dot(s["rot"][2],r["rot"][2])) < np.cos(np.pi/12) or abs(abs(s["fit"][3])-abs(r["fit"][3])) > 1.0 for r in ranks) and s["well"][2] > 0):
+				ranks.append(s)
+		n = len(ranks)
+		minima = np.zeros((5*n,4))
+		self.rank_turns,self.rank_shapes = [],[]
+		for i,s in enumerate(ranks):
+			#The angles MemPrO keeps, which bring the direction in the protein that is along the normal onto z
+			#(position_point); the rest of the pose is a turn about z
+			zdir = s["rot"][2]
+			minima[i] = [0,10*s["fit"][3],np.arctan2(zdir[0],zdir[1])%(2*np.pi),np.arccos(np.clip(zdir[2],-1,1))]
+			kept = np.asarray(position_point_jit(0,minima[i,2],minima[i,3],jnp.eye(3))).T
+			self.rank_turns.append(s["rot"]@kept.T)
+			self.rank_shapes.append(0.01*s["fit"][4:])
+			minima[n+i] = 1+sum(1 for w in wells if abs(np.dot(rots[w[2]][2],zdir)) > np.cos(np.pi/12))
+			minima[2*n+i] = s["pot"]
+			minima[4*n+i] = 10*np.mean(self.rank_shapes[-1])
+		self.minima = jnp.asarray(minima)
+		self.no_mins = n
+		self.minima_ind = jnp.arange(n)
+		self.new_memt_im = jnp.zeros(n)+self.memt_tails
+		self.new_memt_om = jnp.zeros(n)+self.memt_tails_om
+		self.re_rank_pots = np.array([s["pot"] for s in ranks])
+		self.re_rank_disses = np.array([s["well"][2] for s in ranks])
+		self.re_rank_vals = np.array([value(s["well"][2],s["pot"]) for s in ranks])
+		
+		for i,s in enumerate(ranks):
+			rank_dir = orient_dir+"Rank_"+str(i+1)+"/"
+			os.makedirs(rank_dir,exist_ok=True)
+			if not getattr(self,"make_plots",True):
+				continue
+			curv = np.linspace(-MAX_CURVATURE,MAX_CURVATURE,60)
+			fits = np.array([[0,0,0,s["fit"][3],100*c,100*c] for c in curv])
+			for x,y,label,title,name in ((s["well"][0],s["well"][1],"Z","z position relative to centre of membrane","Z_potential_curve"),
+					(curv,lean.shape_pot_many(fits,np.repeat(s["rot"][None],60,axis=0)),"Curvature (1/A)","curvature (sphere)","curv_potential_curve")):
+				plt.plot(x,y)
+				plt.ylabel("Potential energy")
+				plt.xlabel(label)
+				plt.title("Potential energy against "+title)
+				plt.tight_layout()
+				plt.savefig(rank_dir+name+".png")
+				plt.clf()
+
 	#A function that calculates if a protein is fully ejected from the membrane
 	@jax.jit
 	def calc_in_water_jit(self,position,tol,mem_structure_im,mem_structure_om):
@@ -2586,6 +2878,11 @@ class MemBrain:
 		meml = -l_w/2.0 -h1_w -h2_w-h3_w
 		mem_structure_om = jnp.array([meml,meml+h1_w,meml+h2_w+h1_w,meml+h2_w+h1_w+h3_w,meml+h2_w+h1_w+h3_w+l_w,meml+h2_w+h1_w+2*h3_w+l_w,meml+2*h2_w+h1_w+2*h3_w+l_w,meml+2*h2_w+2*h1_w+2*h3_w+l_w])
 		
+		if(self.rank_shapes is not None):
+			_,depth,ang1,ang2 = np.asarray(min_poses[ind])
+			turn = np.asarray(self.rank_turns[ind])
+			poses = position_point_jit(depth,ang1,ang2,self.p_surface_poses)@turn.T
+			return 100.0*self.shape_pots(poses,rotate_spheres(0,ang1,ang2,self.p_spheres)@turn.T,*self.rank_shapes[ind],1)[:self.n_surf]
 		return self.calc_pot_per_bead(position,mem_structure_im,mem_structure_om)[:self.n_surf]
 	
 	
@@ -2813,6 +3110,8 @@ class MemBrain:
 			rank_flip = self.rank_flips[i] if i < len(self.rank_flips) else self.flip
 			#Turning the protein over turns the membrane's curvature over with it
 			curv_str = " -curv "+str(10*np.abs(min_curvs[i]))+",0.1,"+str(rank_flip*np.sign(min_curvs[i]-1e-9))
+			if(self.rank_shapes is not None and abs(self.rank_shapes[i][0]-self.rank_shapes[i][1]) > 1e-9):
+				curv_str = " -curv_xy %.6f,%.6f"%tuple(10*rank_flip*self.rank_shapes[i])
 			print("Building rank "+str(i+1)+" with Insane4MemPrO:")
 			cg_sys_dir = rank_dir+"CG_System_rank_"+str(i+1)+"/"
 			run_str = shlex.quote(sys.executable)+" "+shlex.quote(insane_path)+" "+build_args.strip()+" -o "+shlex.quote(cg_sys_dir+"CG-system.gro")+" -p "+shlex.quote(cg_sys_dir+"topol.top")+" -f "+shlex.quote(cg_sys_dir+"protein-cg.pdb")+box_str+curv_str
@@ -2886,7 +3185,6 @@ class MemBrain:
 			infos = open(os.path.join(rank_dir,"info_rank_"+str(i+1)+".txt"),"w")
 			infos.write("Iter-Membrane distance (for -dm only): "+str(form(2*min_zdist[i]))+" A \n")
 			infos.write("Potential Energy (rel): "+str(form(min_pots[i]))+"\n")
-			infos.write("Global curvature (-c): "+str(form(min_curvs[i]))+" A^-1 \n")
 			infos.write("(Inner) Membrane Thickness: "+str(form(10+self.new_memt_im[i]))+" A \n")
 			infos.write("Outer Membrane Thickness (for -dm only): "+str(form(10+self.new_memt_om[i]))+" A \n")
 			infos.write("Re-rank Pots (for not -dm only): "+str(form(self.re_rank_pots[i]))+"\n")
@@ -2897,6 +3195,9 @@ class MemBrain:
 			start_xydir =  position_point_jit(0,min_poses[i][2],0.0,jnp.array([[0.0,-1.0,0.0]]))[0,:2]
 			
 			orient_poses = np.array(position_point_jit(min_poses[i][1],min_poses[i][2],min_poses[i][3],self.all_poses))
+			curv_x,curv_y = (min_curvs[i],min_curvs[i]) if self.rank_shapes is None else (float(c) for c in self.rank_shapes[i])
+			if(self.rank_turns is not None):
+				orient_poses = orient_poses@self.rank_turns[i].T
 			side_note = "off (-side off)"
 			rank_flip = flip
 			if(sidedness == "auto" and self.dbmem):
@@ -2919,9 +3220,18 @@ class MemBrain:
 				rank_flip,uni_note = uniprot_side.choose(uni,i+1,uni_meta,orient_poses,rank_flip*flip,flip)
 				side_note += " (initial)\n"+uni_note
 			self.rank_flips.append(rank_flip)
+			#As the structure is written: turning the protein over turns a dome into a bowl
+			infos.write("Global curvature (-c): %.6f A^-1 \n"%(rank_flip*min_curvs[i]+0.0))
+			if(self.rank_shapes is not None):
+				infos.write("Curvature along x and y (-c): %.6f %.6f A^-1 \n"%(rank_flip*curv_x+0.0,rank_flip*curv_y+0.0))
+				if(i == 0):
+					infos.write("Membrane shape (-cs): "+self.shape_note+"\n")
 			infos.write("Sidedness (-side): "+side_note+"\n")
 			ranks.write(str(i+1)+"\t "+str(form(min_pots[i]))+"\t"+str(form(min_hits[i]))+"\t"+str(form(self.re_rank_pots[i]))+"\t"+str(form(self.re_rank_disses[i]))+"\t"+str(form(self.re_rank_vals[i]))+"\n")#+"\t"+str(pm)+"\t"+str(mm)+"\n")
 			new_file = open(os.path.join(rank_dir,"oriented_rank_"+str(i+1)+".pdb"),"w")
+			if(curv_x != 0 or curv_y != 0):
+				#Read by MemPrOD
+				new_file.write("REMARK   MEMPRO CURVATURE X Y %10.6f %10.6f\n"%(rank_flip*curv_x+0.0,rank_flip*curv_y+0.0))
 			if(self.build_no > i):
 				cg_sys_dir = rank_dir+"CG_System_rank_"+str(i+1)
 				if(not os.path.exists(cg_sys_dir)):
@@ -2996,13 +3306,18 @@ class MemBrain:
 			yext = max(np.max(orient_poses[:,1]),-np.min(orient_poses[:,1]))
 			big_ext = max(xext,yext)+10
 			
-			rader = np.abs(1/min_curvs[i])
+			if(curv_x == 0 and curv_y == 0):
+				rader = np.inf
+			else:
+				rader = np.abs(1/min_curvs[i]) if min_curvs[i] != 0 else np.inf
 			if(big_ext < rader):
 				anger = np.arcsin(big_ext/rader)
 			else:
 				anger = np.pi
 			
-			if(min_curvs[i] > 0):
+			if(abs(curv_x-curv_y) > 1e-9):
+				xyz,norms = torus_patch(0.4,big_ext,curv_x,curv_y)
+			elif(min_curvs[i] > 0):
 				xyz,norms = SphereGridN(0.4,anger,rader)
 				xyz[:,2] *= -1
 			elif(min_curvs[i] < 0):
@@ -3250,6 +3565,53 @@ def _position_point(in_depth,ang1,ang2,poses):
 
 
 #A function for positioning a set of points (in a smoother manner as this is better for minimisation)
+#The tightest curvature a membrane is fitted with, a radius of 57 A: MemPrOD needs over 55 A
+MAX_CURVATURE = 0.0175
+#How much better a more curved shape has to score (0.8 of the well's depth less the potential, which is how MemPrO's
+#re-ranking weighs the two). Proteins that
+#are in flat membranes gain up to about 50, or a fifth of the well, from curvature that MemPrOD's deformations also give
+#(OmpF, TMEM16, CLC); an ATP synthase dimer or Piezo gains 200 to 1000
+SHAPE_MARGIN = 75.0
+#and the potential alone by over this
+POTENTIAL_MARGIN = 50.0
+#A symmetry axis counts for the membrane's shape and the protein's tilt if it relates over this fraction of the protein
+SHARED_SYMMETRY = 0.5
+#A well deeper than this says no more about a pose: a large soluble domain deepens it to over 1000 wherever the membrane
+#would have to pass over it, which would hide poses with a much lower potential
+DEEP_WELL = 300.0
+#and between two shapes, a deeper well counts for at most this
+WELL_GAIN = 100.0
+#A protein with a potential below this in a flat membrane is not tried in a curved one (-cs auto)
+FLAT_POTENTIAL = -15.0
+
+#Rotation matrix that turns a direction onto z
+def turn_to_z(direc):
+	direc = np.asarray(direc,dtype=float)/np.linalg.norm(direc)
+	if(direc[2] < -1+1e-9):
+		return np.diag([1.0,-1.0,-1.0])
+	v = np.cross(direc,[0.0,0.0,1.0])
+	vx = np.array([[0,-v[2],v[1]],[v[2],0,-v[0]],[-v[1],v[0],0]])
+	return np.eye(3)+vx+vx@vx/(1.0+direc[2])
+
+#Rotation matrix for a turn of |vec| radians about vec
+def rotation_of(vec):
+	ang = jnp.sqrt(jnp.sum(vec*vec)+1e-16)
+	x,y,z = vec/ang
+	cross = jnp.array([[0.0,-z,y],[z,0.0,-x],[-y,x,0.0]])
+	return jnp.eye(3)+jnp.sin(ang)*cross+(1-jnp.cos(ang))*cross@cross
+
+#Height of a point above a circle through the origin with its centre at z = -1/curv, in the plane of a (along the
+#membrane) and h (across it), along the circle's normal. Written so that it is exact and smooth through curv = 0
+def arc_height(a,h,curv):
+	return (curv*(a*a+h*h)+2*h)/(1+jnp.sqrt(curv*curv*a*a+(1+curv*h)**2+1e-12))
+
+#Height of points above a curved membrane's midplane, along its normal. The midplane passes through the origin, where it
+#is level and its curvature is curv_x along x and curv_y along y (1/A, above 0 where it falls away from the origin). It
+#is a patch of a torus, on which the distance is exact: a sphere where the two are equal, a ridge where one is 0 and a
+#saddle where their signs differ
+def membrane_height(poses,curv_x,curv_y):
+	return arc_height(poses[...,0],arc_height(poses[...,1],poses[...,2],curv_y),curv_x)
+
 def position_pointv2(in_depth,zdir,xydir,poses):
 	ep = rot_ep
 	zdir /= jnp.linalg.norm(zdir)
@@ -3717,6 +4079,24 @@ def SphereGridN(den,end_ang,orad):
 
 	return np.array(grid_points),np.array(direcs)
 
+#Points on the midplane of a membrane with a curvature along x and one along y (membrane_height), out to rad from the
+#z axis, and its normals there. A quarter turn either way at most
+def torus_patch(den,rad,curv_x,curv_y):
+	reach = [min(1.6*rad,0.5*np.pi/max(abs(c),1e-9)) for c in (curv_x,curv_y)]
+	step = 0.5*np.pi/den
+	u,v = np.meshgrid(*[np.linspace(-r,r,2*int(np.ceil(r/step))+1) for r in reach],indexing="ij")
+	u,v = u.ravel(),v.ravel()
+	def circle(s,curv):
+		return (s,np.zeros_like(s)) if abs(curv) < 1e-9 else (np.sin(curv*s)/curv,(np.cos(curv*s)-1)/curv)
+	x,h = circle(u,curv_x)
+	y,z = circle(v,curv_y)
+	n_y,n_z = np.sin(curv_y*v),np.cos(curv_y*v)
+	xyz = np.stack((x,y+h*n_y,z+h*n_z),axis=1)
+	n_u = np.cos(curv_x*u)
+	norms = np.stack((np.sin(curv_x*u),n_u*n_y,n_u*n_z),axis=1)
+	near = np.hypot(xyz[:,0],xyz[:,1]) <= rad
+	return xyz[near],norms[near]
+
 def DiskGrid(den,orad):
 	grid_points = []
 	direcs = []
@@ -3884,7 +4264,10 @@ def write_streamlined(work_dir,out_dir):
 	shutil.rmtree(work_dir)
 	print("Best orientation written to "+out_dir+"oriented.pdb")
 
-def detect_symmetry_axis(path):
+#With whole, the axis that most of the protein shares, found from every group of alike chains (a c-ring's own axis is not
+#that of the ATP synthase), and also the fraction of the residues it relates
+def detect_symmetry_axis(path,whole=False):
+	from difflib import SequenceMatcher
 	from itertools import combinations
 
 	chains = {}
@@ -3912,15 +4295,26 @@ def detect_symmetry_axis(path):
 	if len(points) < 2:
 		raise ValueError("need at least two protein chains with 20 or more matching CA or BB positions to detect symmetry")
 
+	#Matching residues of two chains: by number or, where the numbers disagree (chains renumbered from 1 that start at
+	#different residues), by aligning their sequences
+	def matching(a,b):
+		enough = lambda pairs: len(pairs) >= 20 and len(pairs)/min(len(points[a]),len(points[b])) >= 0.75
+		pairs = [(key,key) for key in points[a].keys() & points[b].keys()
+			if points[a][key][0] == points[b][key][0]]
+		if not enough(pairs):
+			keys = list(points[a]),list(points[b])
+			blocks = SequenceMatcher(None,*([points[c][key][0] for key in ks] for c,ks in zip((a,b),keys)),autojunk=False).get_matching_blocks()
+			pairs = [(keys[0][m.a+i],keys[1][m.b+i]) for m in blocks if m.size >= 5 for i in range(m.size)]
+		return pairs if enough(pairs) else None
+
 	fits = {}
 	names = list(points)
 	for a,b in combinations(names,2):
-		common = [key for key in points[a].keys() & points[b].keys()
-			if points[a][key][0] == points[b][key][0]]
-		if len(common) < 20 or len(common)/min(len(points[a]),len(points[b])) < 0.75:
+		common = matching(a,b)
+		if common is None:
 			continue
-		p = np.array([points[a][key][1] for key in common])
-		q = np.array([points[b][key][1] for key in common])
+		p = np.array([points[a][key][1] for key,_ in common])
+		q = np.array([points[b][key][1] for _,key in common])
 		pc,qc = p.mean(axis=0),q.mean(axis=0)
 		u,_,vt = np.linalg.svd((p-pc).T@(q-qc))
 		rot = u@np.diag([1.0,1.0,np.linalg.det(u@vt)])@vt
@@ -3944,6 +4338,10 @@ def detect_symmetry_axis(path):
 					stack.append(other)
 		components.append(component)
 
+	if whole:
+		from scipy.spatial import cKDTree
+		every = np.array([point for entry in chains.values() for _,point in max(entry.values(),key=len).values()])
+	found = []
 	for component in sorted(components,key=len,reverse=True):
 		if len(component) < 2:
 			continue
@@ -3990,9 +4388,22 @@ def detect_symmetry_axis(path):
 			continue
 		if axis[np.argmax(np.abs(axis))] < 0:
 			axis = -axis
-		return axis,order,float(np.average([fits[pair][2] for pair in fits
+		rmsd = float(np.average([fits[pair][2] for pair in fits
 			if pair[0] in component and pair[1] in component]))
+		if not whole:
+			return axis,order,rmsd
+		#The part of the whole that one step about the axis brings onto itself, whichever chains it is in
+		a,b,*_ = min(rotations,key=lambda r: (round(abs(r[2]-360.0/order)/5),fits[r[0],r[1]][2]))
+		rot,trans,_ = fits[a,b]
+		onto = [np.mean(cKDTree(every).query(moved)[0] < 1.5) for moved in (every@rot+trans,(every-trans)@rot.T)]
+		found.append((axis,order,rmsd,sum(len(points[chain]) for chain in component),float(max(onto))))
 
+	if found:
+		#Groups of different chains that share an axis (the alpha and beta subunits of a dimer) count together
+		shared = lambda f: sum(g[3] for g in found if g[1] == f[1] and abs(np.dot(f[0],g[0])) > np.cos(np.radians(10)))
+		part = lambda f: max(shared(f)/len(every),f[4])
+		best = max(found,key=part)
+		return best[0],best[1],best[2],part(best)
 	if fits:
 		raise ValueError("matching chains were found, but their rotations do not support a consistent cyclic symmetry axis")
 	raise ValueError("no sufficiently similar multi-chain assembly was found for symmetry detection")
@@ -4037,6 +4448,8 @@ def main():
 	parser.set_defaults(use_weights=False)
 	parser.add_argument("-c","--curvature",action="store_true",help="Toggle curvature minimisation.")
 	parser.set_defaults(curvature=False)
+	parser.add_argument("-cs","--curvature_shape",choices=["auto","sphere","two"],help="Shape of the membrane fitted with -c. sphere: one curvature, the same in every direction; two: one along x and another along y (a ridge where one is 0, a saddle where their signs differ); auto: flat, sphere or two, the simplest that no other clearly beats, with two only where the protein's symmetry allows it (Default: auto)")
+	parser.set_defaults(curvature_shape="auto")
 	parser.add_argument("-flip","--flip",action="store_true",help="Turns the protein over (180 degrees about x) after orientation, after -side.")
 	parser.set_defaults(flip=False)
 	parser.add_argument("-la","--long_axis",choices=["on","off"],help="With -dm, turn the protein so its long axis lies along z before the search (the membranes' starting separation is estimated along z) and add a start with the membrane normals along it (Default: on; not used without -dm)")
@@ -4408,6 +4821,19 @@ def run(args,argv):
 	#We have to recenter when using -tm to allow for smoother rotations during the minimisation steps
 	PDB_helper_test.recenter_bvals()
 
+	#-c: the protein's symmetry axis, if it has one, for the shape of the membrane. It is turned along with the protein below
+	shape_axis,shape_order = None,None
+	if(args.curvature):
+		try:
+			shape_axis,shape_order,shape_rmsd,shared = detect_symmetry_axis(fn,whole=True)
+			print("C%d symmetry of %.0f%% of the protein (mean chain-fit RMSD %.2f A)"%(shape_order,100*shared,shape_rmsd))
+			if(shared < SHARED_SYMMETRY):
+				print("This is the symmetry of a part of the protein only, so it is not used for the membrane's shape")
+				shape_axis,shape_order = None,None
+		except ValueError as err:
+			print("No symmetry axis for the membrane's shape: "+str(err))
+		before = np.asarray(PDB_helper_test.all_poses,dtype=float)
+
 	#For periplasmic spanning proteins we start with the longest dimension in the Z-axis
 	if(not args.dual_membrane and not args.symmetry):
 		jax.block_until_ready(PDB_helper_test.starting_orientation_v2())
@@ -4429,6 +4855,10 @@ def run(args,argv):
 	if(args.dual_membrane and args.long_axis == "on" and not args.symmetry):
 		print("Long axis turned onto z for the double-membrane search (it was %.1f degrees from z)"%PDB_helper_test.align_long_axis())
 	data = PDB_helper_test.get_data()
+	if(shape_axis is not None):
+		after = np.asarray(PDB_helper_test.all_poses,dtype=float)
+		u,_,vt = np.linalg.svd((before-before.mean(axis=0)).T@(after-after.mean(axis=0)))
+		shape_axis = np.asarray(shape_axis)@u@np.diag([1.0,1.0,np.sign(np.linalg.det(u@vt))])@vt
 
 	#Creating MemBrain class
 	Mem_test = MemBrain(data,int_data,args.peripheral,0,args.predict_pg_layer,mem_data,args.curvature,args.dual_membrane,args.write_bfactors,ranker,args.symmetry)
@@ -4465,11 +4895,15 @@ def run(args,argv):
 	cols,pot_grid = Mem_test.collect_minima_info(grid_size)
 	print("Done")
 
-	print("Approximating minima depth...")
-	Mem_test.approx_minima_depth_all(0.8,orient_dir)
+	if(args.curvature and not args.peripheral):
+		print("Fitting the shape of the membrane...")
+		Mem_test.fit_shapes(args.curvature_shape,orient_dir,shape_axis,shape_order)
+	else:
+		print("Approximating minima depth...")
+		Mem_test.approx_minima_depth_all(0.8,orient_dir)
 	print("Done")
 
-	if(not args.dual_membrane and args.rank == "auto"):
+	if(not args.dual_membrane and args.rank == "auto" and Mem_test.rank_shapes is None):
 		print("Re-ranking minima...")
 		Mem_test.re_rank_minima(orient_dir)
 		print("Done")

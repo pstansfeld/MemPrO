@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 
 import sys,math,random,os,re,shutil
+sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+import curved_shape
 import numpy as np
 import matplotlib.pyplot as plt
 import scipy as sp
@@ -3577,6 +3579,7 @@ are not specified. Curvature can be specified using -curv.
 	("-ps",		Option(float,		1,		  0, "Specifies the distance (nm) between inner and outer membrane, when set to 0 only a single membrane is built")),
 	("-curv",		Option(str,		1,		  "0,0,1", "Curvature of the membrane, consists of 3 comma separated values. The curvature at the middle the curvature as it relaxes back to planar and the direction of the curvature.")),
 	("-curv_o",		Option(str,		1,		  "0,0,1", "Curvature of the outer membrane, see -curv")),
+	("-curv_xy",		Option(str,		1,		  "", "Curvatures (nm^-1) along x and along y at the protein, comma separated: above 0 where the membrane falls away from the z axis, below 0 where it rises. A ridge has one of them 0 and a saddle one of each sign. The rest of the box is filled with the membrane that bends least. For one membrane, in place of -curv.")),
 	("-curv_ext",		Option(float,		1,		  3, "Extent of curved region in the absence of a protein.")),
 	#("-pore",		Option(bool,		0,		  None, "Create a pore, with inner radius equal to -curv_ext and length equal to -ps")),
 	("-loc",	  Option(str,		 1,		None, "Currently WIP; do not use. Input .npz for localisation data to bias lipid arrangement.")),
@@ -3689,9 +3692,56 @@ SpGrid =  jnp.array(SphereGridAng(20,np.pi/2))
 memdata = options["-def"].value
 memdata_o = options["-def_o"].value
 dual_def = float(options["-ps"].value) > 1e-5
-if (memdata or memdata_o) and abs(float(options["-curv"].value.split(",")[0])) > 1e-9:
-	print("ERROR: -def (MemPrOD deformations) cannot be used with -curv (a curved membrane)")
-	exit(1)
+#For a curved membrane (MemPrO -c) MemPrOD's data has a Curvature.npz: its surfaces are heights along the normal of that
+#sphere, on a grid of distances along the sphere from the z axis. The curvature is taken from there if -curv is not given.
+#It holds the curvature along x and that along y, the same for a sphere, and is used as -curv_xy.
+def_curv = 0.0
+def_curv_xy = None
+if memdata and os.path.exists(os.path.join(memdata,"Curvature.npz")):
+	def_curv_xy = 10*np.ravel(np.load(os.path.join(memdata,"Curvature.npz"))["arr_0"]).astype(float)
+	def_curv_xy = def_curv_xy[[0,-1]]
+	#Only a sphere can be built with -curv
+	def_curv = float(def_curv_xy[0]) if def_curv_xy[0] == def_curv_xy[1] else 0.0
+curv_xy = None
+if options["-curv_xy"].value:
+	try:
+		curv_xy = np.array([float(c) for c in options["-curv_xy"].value.split(",")])
+		if len(curv_xy) != 2:
+			raise ValueError
+	except ValueError:
+		print("ERROR: -curv_xy is two numbers with a comma between (nm^-1), e.g. -curv_xy 0.12,0")
+		exit(1)
+	if abs(float(options["-curv"].value.split(",")[0])) > 1e-9:
+		print("ERROR: give -curv or -curv_xy, not both")
+		exit(1)
+	if memdata:
+		def_both = np.zeros(2) if def_curv_xy is None else def_curv_xy
+		if np.abs(curv_xy-def_both).max() > 0.1*max(np.abs(def_both).max(),1e-3):
+			print("ERROR: -curv_xy %g,%g nm^-1 does not match the curvatures the deformations were predicted for (%g,%g nm^-1); leave out -curv_xy to use those"%(*curv_xy,*def_both))
+			exit(1)
+		curv_xy = def_both
+	if np.abs(curv_xy).max() < 1e-4:
+		curv_xy = None
+elif def_curv_xy is not None and abs(float(options["-curv"].value.split(",")[0])) < 1e-9:
+	curv_xy = def_curv_xy
+	print("Curvature from MemPrOD's data: -curv_xy %.6f,%.6f"%tuple(curv_xy))
+if curv_xy is not None:
+	def_curv = 0.0
+	clash = [o for o,on in (("-ps",dual_def),("-micelle",options["-micelle"].value),("-radius",options["-radius"].value > 0),("-ct",options["-ct"].value != None),("-fs",options["-fs"].value is not None)) if on]
+	if clash:
+		print("ERROR: -curv_xy cannot be used with "+", ".join(clash))
+		exit(1)
+#Set once the protein is placed: the membrane's shape for -curv_xy
+curved_membrane = None
+given_curv = [float(c) for c in options["-curv"].value.split(",")]
+given_curv = given_curv[0]*(np.sign(given_curv[2]) if len(given_curv) == 3 else 1)
+if (memdata or memdata_o) and abs(given_curv) > 1e-9:
+	if dual_def or def_curv == 0:
+		print("ERROR: -def (MemPrOD deformations) cannot be used with -curv (a curved membrane) unless MemPrOD predicted them for a curved membrane")
+		exit(1)
+	if given_curv*def_curv < 0 or abs(given_curv-def_curv) > 0.1*abs(def_curv):
+		print("ERROR: -curv %g nm^-1 does not match the curvature the deformations were predicted for (%g nm^-1); leave out -curv to use that"%(given_curv,def_curv))
+		exit(1)
 if memdata_o and not dual_def:
 	print("ERROR: -def_o is for the second membrane of a double membrane (-ps)")
 	exit(1)
@@ -3716,6 +3766,59 @@ deformations = [load_deformation(memdata,0) if memdata else None,load_deformatio
 #Only a single membrane's deformation turns and shifts the protein
 rot_mat_def = deformations[0]["rot"] if deformations[0] is not None and not dual_def else np.eye(3)
 z_change = float(deformations[0]["zch"]) if deformations[0] is not None and not dual_def else 0.0
+
+def unroll(xyz,curv):
+	"""Coordinates (nm) about a curved membrane's midplane, a sphere through the origin with its centre at z = -1/curv:
+	x,y become distances along the sphere from the z axis and z the height along its normal, as in MemPrOD."""
+	xyz = np.asarray(xyz,dtype=float).reshape(-1,3)
+	if isinstance(curv,tuple):
+		return curved_shape.unroll(xyz,*curv)
+	if abs(curv) < 1e-5 or len(xyz) == 0:
+		return xyz.copy()
+	x,y,z = xyz.T
+	r = np.hypot(x,y)
+	rho = np.hypot(curv*r,1+curv*z)
+	scale = np.where(r > 1e-9,np.arctan2(abs(curv)*r,1+curv*z)/abs(curv)/np.maximum(r,1e-9),1.0)
+	return np.stack((x*scale,y*scale,(curv*r*r+2*z+curv*z*z)/(1+rho)),axis=1)
+
+def roll(uvh,curv):
+	"""Back from unroll."""
+	uvh = np.asarray(uvh,dtype=float).reshape(-1,3)
+	if isinstance(curv,tuple):
+		return curved_shape.roll(uvh,*curv)
+	if abs(curv) < 1e-5 or len(uvh) == 0:
+		return uvh.copy()
+	u,v,h = uvh.T
+	arc = np.hypot(u,v)
+	rho = 1+curv*h
+	scale = np.where(arc > 1e-9,rho*np.sin(abs(curv)*arc)/(abs(curv)*np.maximum(arc,1e-9)),rho)
+	return np.stack((u*scale,v*scale,(rho*np.cos(curv*arc)-1)/curv),axis=1)
+
+def midplane_arc(r,curv,rcurv,ang):
+	"""Distance (nm) along the undeformed midplane from the z axis to the point r from the axis: over the curved cap, the
+	arc on which it returns to flat, and the flat membrane outside them (the profile create_leaflet builds)."""
+	if curv < 1e-5 or rcurv < 1e-5:
+		return r
+	cap,flat = np.sin(ang)/curv,np.sin(ang)*(1/curv+1/rcurv)
+	if r <= cap:
+		return np.arcsin(min(r*curv,1.0))/curv
+	if r < flat:
+		return ang/curv+(ang-np.arcsin((flat-r)*rcurv))/rcurv
+	return ang*(1/curv+1/rcurv)+r-flat
+
+def site_deformation(gi,x,y,normal,leaflet,box_x,box_y):
+	"""deformation_at for a lipid site at box position x,y on the undeformed surface of a leaflet (1 upper, -1 lower),
+	whose upward normal is given. On a curved membrane the map is read at the point of the midplane below the site."""
+	if curved_membrane is not None and deformations[gi] is not None:
+		mx,my = x-box_x/2-leaflet*2*normal[0],y-box_y/2-leaflet*2*normal[1]
+		u,v,_ = curved_shape.unroll([[mx,my,float(curved_membrane.height(mx,my))]],curved_membrane.kx,curved_membrane.ky)[0]
+		return deformation_at(gi,box_x/2+u,box_y/2+v,box_x,box_y)
+	if def_curv != 0 and deformations[gi] is not None:
+		mx,my = x-box_x/2-leaflet*2*normal[0],y-box_y/2-leaflet*2*normal[1]
+		r = np.hypot(mx,my)
+		scale = midplane_arc(r,curvs_mid[gi],rcurvs_mid[gi],ang_exts[gi])/r if r > 1e-6 else 1.0
+		x,y = box_x/2+mx*scale,box_y/2+my*scale
+	return deformation_at(gi,x,y,box_x,box_y)
 
 def deformation_at(gi,x,y,box_x,box_y):
 	"""MemPrOD's midplane shift (nm) and thickness scale for membrane gi at box positions x,y (nm), where its grid
@@ -4134,6 +4237,12 @@ if(add_pore):
 prot_dirs = []
 prot_rings = []
 
+#The box for -curv_xy, which has to hold the whole of the membrane's rise with water above and below
+def fit_box():
+	pbcSetX[0],pbcSetY[1] = (float(b) for b in curved_membrane.box)
+	pbcSetZ[2] = max(pbcSetZ[2],2*float(np.abs(curved_membrane.z).max())+10)
+	print("Curved membrane: "+curved_membrane.describe())
+
 
 
 
@@ -4146,6 +4255,9 @@ if not tm or options["-ct"].value != None or using_temp:
    
 	grow_box(pbcSetX,0,bsize,bsize*2+2)
 	grow_box(pbcSetY,1,bsize,bsize*2+2)
+	if curv_xy is not None:
+		curved_membrane = curved_shape.CurvedMembrane(*curv_xy,None,(pbcSetX[0],pbcSetY[1]),extent=extent)
+		fit_box()
 		
 	pbcx = pbcSetX and pbcSetX[0]
 	pbcy = pbcSetY and pbcSetY[1]
@@ -4273,12 +4385,22 @@ if(using_temp or tm):
 		
 		rang = np.max([xrang,yrang])/2
 		extent = rang
+		#A cap cannot be wider than its sphere: a protein wider than that is curved up to 70 degrees from the z axis
+		if np.max(curvs_mid)*extent > np.sin(np.radians(70)):
+			extent = np.sin(np.radians(70))/np.max(curvs_mid)
 		ang_exts = np.array([np.arcsin(curvs_mid[0]*extent),np.arcsin(curvs_mid[1]*extent)])
 		
 		bsize,bheight = get_box_size(curvs_mid[0],rcurvs_mid[0],ang_exts[0],add_pore)
 		grow_box(pbcSetX,0,bsize,bsize*2+2)
 		grow_box(pbcSetY,1,bsize,bsize*2+2)
 		grow_box(pbcSetZ,2,bsize,bheight*2+10)
+		if curv_xy is not None:
+			if any(abs(v) > 1e-9 for i,vec in enumerate((pbcSetX,pbcSetY,pbcSetZ)) for j,v in enumerate(vec) if i != j):
+				print("ERROR: -curv_xy needs a rectangular box")
+				exit(1)
+			beads = np.array(tm[0].coord,dtype=float)
+			curved_membrane = curved_shape.CurvedMembrane(*curv_xy,beads-np.append(beads[:,:2].mean(axis=0),0),(pbcSetX[0],pbcSetY[1]))
+			fit_box()
 		
 			
 		pbcx = pbcSetX and pbcSetX[0]
@@ -4363,6 +4485,11 @@ if(using_temp or tm):
 			prot_lip.coord = list(np.array(prot_lip.coord)+[0,0,zshift])				
   
 			if(not prot_rings[pind]):
+				#Slices through the membrane are taken along a curved membrane, not across it
+				sphere = cdirs[0]*curvs_mid[0] if not using_temp and zdist <= 1e-5 and not add_pore else 0.0
+				if curved_membrane is not None:
+					sphere = (curved_membrane.kx,curved_membrane.ky)
+				prot_level = unroll(prot.coord,sphere)
 				for dmi in range(2):
 					if(dmi == 0 or (not using_temp and zdist > 1e-5)):
 						if(not using_temp and zdist > 1e-5):
@@ -4372,7 +4499,7 @@ if(using_temp or tm):
 
 
 						for zt in np.linspace(ztestpos-4,ztestpos+4,25):
-							in_mem = get_box_slice(np.array(prot.coord),[0,0,zt],[100,100,0.5])
+							in_mem = get_box_slice(prot_level,[0,0,zt],[100,100,0.5])
 							if in_mem.size > 0:
 								xmin = np.min(in_mem[:,0])
 								xmax = np.max(in_mem[:,0])
@@ -4402,7 +4529,7 @@ if(using_temp or tm):
 										if gridd[xi,yi] == 1:
 											for pi in range(10):
 												new_coord = np.array([xxs[xi],yys[yi],zt])+packer[pi]
-												prot_lip.coord.extend([new_coord])
+												prot_lip.coord.extend(list(roll([new_coord],sphere)))
 
 			prot.coord = np.dot(rot_mat,np.array(prot.coord).T).T	
 			prot_lip.coord = np.dot(rot_mat,np.array(prot_lip.coord).T).T	 
@@ -4740,7 +4867,12 @@ if lipL:
 				lo_grid[:,2] = -lo_grid[:,2]-2
 
 
-			if(cdirs[i] < 0):
+			if(curved_membrane is not None):
+				#Both leaflets as evenly spaced sites 2 nm from the midplane
+				site_rng = np.random.default_rng(random.getrandbits(32))
+				up_grid,direcs = curved_membrane.leaflet(2.0,(np.pi/(2*density_u[i]))**2,site_rng)
+				lo_grid,direcs2 = curved_membrane.leaflet(-2.0,(np.pi/(2*density_l[i]))**2,site_rng)
+			elif(cdirs[i] < 0):
 				temp = up_grid
 				up_grid = lo_grid
 				lo_grid= temp
@@ -4832,8 +4964,12 @@ if lipL:
 		for si in test_pts:
 			if avoid is not None and avoid((gp[0]+si[0],gp[1]+si[1])):
 				continue
-			zdef,mtdef = deformation_at(gi,gp[0]+si[0],gp[1]+si[1],pbcx,pbcy)
-			poser = np.array([gp[0],gp[1],float(mtdef)*gp[2]+zdist*(gi*2-1)+float(zdef)+membrane_shift(gi)])
+			zdef,mtdef = site_deformation(gi,gp[0]+si[0],gp[1]+si[1],direc,sgn,pbcx,pbcy)
+			if def_curv != 0 or curved_membrane is not None:
+				#The leaflet's surface is 2 nm from the midplane, along the normal
+				poser = np.array(gp[:3])+(sgn*2*(float(mtdef)-1)+float(zdef))*np.asarray(direc)
+			else:
+				poser = np.array([gp[0],gp[1],float(mtdef)*gp[2]+zdist*(gi*2-1)+float(zdef)+membrane_shift(gi)])
 			coll = False
 			path = [poser+si]
 			near_prot = near_protein(prot_tree,prot_coords,poser,si,tails,fudge_radius) if tm else prot_coords
@@ -4867,21 +5003,37 @@ if lipL:
 
 	#-footprint map needs a flat membrane filling the box
 	def membrane_flat(gi):
-		return (not add_pore) and (not is_micelle) and mem_outer_red < 0 and min(curv_up[gi],rcurv_up[gi]) < 1e-5 and min(curv_lo[gi],rcurv_lo[gi]) < 1e-5
+		return curved_membrane is None and (not add_pore) and (not is_micelle) and mem_outer_red < 0 and min(curv_up[gi],rcurv_up[gi]) < 1e-5 and min(curv_lo[gi],rcurv_lo[gi]) < 1e-5
+
+	#A single curved membrane. The regions a protein encloses in it are found on the membrane unrolled about its sphere
+	#(unroll), in a box that holds the unrolled protein, and are the same as a flat membrane's there
+	def membrane_sphere(gi):
+		if add_pore or is_micelle or zdist > 1e-5 or gi != 0 or len(prot_coords_plain) == 0 or using_temp:
+			return 0.0
+		if curved_membrane is not None:
+			return (curved_membrane.kx,curved_membrane.ky)
+		return cdirs[0]*curvs_mid[0] if min(curvs_mid[0],rcurvs_mid[0]) >= 1e-5 else 0.0
+	sphere = membrane_sphere(0)
+	if sphere != 0:
+		prot_coords_flat = unroll(prot_coords_plain-[pbcx/2,pbcy/2,0],sphere)
+		#Only the protein near the membrane: distances along the sphere mean nothing near its centre
+		prot_flat_near = np.abs(prot_coords_flat[:,2]) < 5.0
+		flat_box = 2*np.abs(prot_coords_flat[prot_flat_near,:2]).max(axis=0)+6.0 if prot_flat_near.any() else np.array([pbcx,pbcy])
+		prot_coords_flat = prot_coords_flat+[flat_box[0]/2,flat_box[1]/2,0]
 
 	fp_map_out = {}
 	#-footprint map: fills each leaflet to (free area)/(area per site), on grid sites the protein leaves free plus sites
 	#added in the largest gaps. A lipid whose tails cannot be traced past the protein moves to a spare site.
 	#Midplane and phosphate depths of flat membrane gi on the footprint grid
 	def membrane_geometry(gi):
-		box_xy = np.array([pbcx,pbcy])
+		box_xy = np.array([pbcx,pbcy]) if sphere == 0 else flat_box
 		nx,ny,px,py = fp_grid(box_xy)
 		mid = zdist*(gi*2-1)+membrane_shift(gi)
 		scale = 1.0
 		if deformations[gi] is not None:
 			#Local midplane shift and thickness from MemPrOD, read as in place_lipid
 			gx,gy = np.meshgrid((np.arange(nx)+0.5)*px,(np.arange(ny)+0.5)*py,indexing="ij")
-			zdef,scale = deformation_at(gi,gx,gy,pbcx,pbcy)
+			zdef,scale = deformation_at(gi,gx,gy,box_xy[0],box_xy[1])
 			mid = mid+zdef
 		half_up,half_lo,source = leaflet_half(gi)
 		return box_xy,mid,half_up*scale,half_lo*scale,"%.2f/-%.2f nm (from %s)"%(half_up,half_lo,source)
@@ -4938,7 +5090,11 @@ if lipL:
 	#Footprint maps, and which enclosed regions get lipids (printed)
 	def membrane_maps(gi):
 		box_xy,mid,half_up,half_lo,desc = membrane_geometry(gi)
-		maps = footprint_maps(prot_coords_plain,prot_radii,box_xy,mid,half_up,half_lo,enclosed_free={"auto":"auto","lipids":True,"empty":False}[enclosed_mode],lining=prot_lining)
+		fp_coords,fp_radii,fp_lining = prot_coords_plain,prot_radii,prot_lining
+		if sphere != 0:
+			fp_coords,fp_radii = prot_coords_flat[prot_flat_near],np.asarray(prot_radii)[prot_flat_near]
+			fp_lining = tuple([v for v,n in zip(part,prot_flat_near) if n] for part in prot_lining)
+		maps = footprint_maps(fp_coords,fp_radii,box_xy,mid,half_up,half_lo,enclosed_free={"auto":"auto","lipids":True,"empty":False}[enclosed_mode],lining=fp_lining)
 		for r in maps["enclosed"]:
 			gets = [name for name in ("upper","lower") if r["lipids"][name]]
 			empty = [name for name in ("upper","lower") if r["lipids"][name] is False]
@@ -5001,9 +5157,14 @@ if lipL:
 				if r["lipids"][name] is not False:
 					continue
 				m = r["masks"][name][::2,::2]
+				if not m.any(): #a region too small for the coarser grid has no room for a lipid either
+					continue
 				half = np.broadcast_to(np.asarray(half,dtype=float),(nx,ny))[::2,::2][m]
 				for k in np.linspace(0,1,int(np.ceil((half.mean()+FP_HEAD)/0.25))+1):
-					beads.append(np.column_stack([gx[::2,::2][m],gy[::2,::2][m],mid[::2,::2][m]+sgn*k*(half+FP_HEAD)]))
+					new = np.column_stack([gx[::2,::2][m],gy[::2,::2][m],mid[::2,::2][m]+sgn*k*(half+FP_HEAD)])
+					if sphere != 0:
+						new = roll(new-[box_xy[0]/2,box_xy[1]/2,0],sphere)+[pbcx/2,pbcy/2,0]
+					beads.append(new)
 		return np.concatenate(beads)
 
 	def place_leaflets_map(gi,test_pts):
@@ -5053,11 +5214,11 @@ if lipL:
 			print("Membrane %d is not a flat membrane filling the box, so lipids are removed around the protein with -footprint clash"%(gi+1))
 		if use_map or enclosed_mode == "lipids":
 			prot_coords = prot_coords_plain
-		elif enclosed_mode == "auto" and membrane_flat(gi) and len(prot_coords_plain) and (options["-ps"].value > 1e-5 or gi == 0):
+		elif enclosed_mode == "auto" and (membrane_flat(gi) or (sphere != 0 and gi == 0)) and len(prot_coords_plain) and (options["-ps"].value > 1e-5 or gi == 0):
 			prot_coords = clash_obstacles(gi)
 		else:
 			if enclosed_mode == "auto" and len(prot_coords_plain) and (options["-ps"].value > 1e-5 or gi == 0):
-				print("-enclosed auto is for flat membranes; regions the protein encloses in membrane %d are left empty (use -enclosed lipids to fill them)"%(gi+1))
+				print("-enclosed auto is for flat membranes and single curved ones; regions the protein encloses in membrane %d are left empty (use -enclosed lipids to fill them)"%(gi+1))
 			prot_coords = prot_coords_fill
 		prot_tree = cKDTree(prot_coords) if len(prot_coords) > 0 else None
 		if(options["-ps"].value > 1e-5 or gi == 0):
@@ -5179,7 +5340,7 @@ if lipL:
 				#midplane, so the tails are scaled with it. Unscaled, the tails of a thinned region reach through the
 				#midplane into the other leaflet, where beads of opposite leaflets can land on top of each other
 				#(infinite forces in the first minimisation).
-				_,mtdef = deformation_at(gi,path[0][0]+pos[0],path[0][1]+pos[1],pbcx,pbcy)
+				_,mtdef = site_deformation(gi,path[0][0]+pos[0],path[0][1]+pos[1],pos_dir[3:6],leaflet,pbcx,pbcy)
 				mtdef = float(mtdef)
 				new_poses = []
 				for ai in range(az.shape[0]):
@@ -5357,7 +5518,12 @@ if solv:
 					rad = mem_outer_red   
 				else:
 					rad = 1000
-			if(cdirs[0] < 0):
+			if(curved_membrane is not None):
+				#Solvent goes 2 nm and more from the midplane, as below, but measured along the normal
+				gk,gj,gi_ = np.meshgrid(np.arange(nx),np.arange(ny),np.arange(nz),indexing="ij")
+				at = np.stack((pbcx*gk/nx-pbcx/2+((gi_+gj)%2)*0.5*dx,pbcy*gj/ny-pbcy/2+(gi_%2)*0.5*dy,pbcz*gi_/nz-mz),axis=-1)
+				grid = (np.abs(curved_membrane.distance(at.reshape(-1,3))) > 2).reshape(nx,ny,nz)
+			elif(cdirs[0] < 0):
 				grid   = [[[((pbcx*k)/nx-pbcx/2)*((pbcx*k)/nx-pbcx/2)+((pbcy*j)/ny-pbcy/2)*((pbcy*j)/ny-pbcy/2) > rad*rad or (pbcz*i)/nz < -leaflet_function((pbcx*k)/nx-pbcx/2+((i+j)%2)*0.5*dx,(pbcy*j)/ny-pbcy/2+(i%2)*0.5*dy,curv_up[0],rcurv_up[0],ang_exts[0],add_pore,inner_lengs[0])[0]-2+mz or (pbcz*i)/nz > -leaflet_function((pbcx*k)/nx-pbcx/2+((i+j)%2)*0.5*dx,(pbcy*j)/ny-pbcy/2+(i%2)*0.5*dy,curv_lo[0],rcurv_lo[0],ang_exts[0],add_pore,inner_lengs[0])[0]+2+mz for i in range(nz)] for j in range(ny)] for k in range(nx)]
 
 			else:  
@@ -5461,7 +5627,10 @@ if solv:
 	
 	else:
 		for gr in grid:
-			lz = cdirs[0]*leaflet_function(gr[1]-pbcx/2,gr[2]-pbcy/2,curv_up[0],rcurv_up[0],ang_exts[0],add_pore,inner_lengs[0])[0]+mz
+			if(curved_membrane is not None):
+				lz = float(curved_membrane.height(gr[1]-pbcx/2,gr[2]-pbcy/2))+mz
+			else:
+				lz = cdirs[0]*leaflet_function(gr[1]-pbcx/2,gr[2]-pbcy/2,curv_up[0],rcurv_up[0],ang_exts[0],add_pore,inner_lengs[0])[0]+mz
 			if(gr[3] > lz):
 				if(not (zpbc or add_pore)):
 					gr[0] += 1

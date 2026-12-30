@@ -180,6 +180,67 @@ class TestDeformationTwoMembranes(unittest.TestCase):
         self.assertAlmostEqual(separation(deformed) - separation(flat_layers), 0.3, delta=0.08)
 
 
+class TestDeformationCurved(unittest.TestCase):
+    """MemPrOD's deformations of a curved membrane (Curvature.npz): heights along the sphere's normal, on a grid of
+    distances along the sphere from the z axis."""
+
+    ARGS = ["-x", "20", "-y", "20", "-z", "20", "-l", "POPC", "-curv_ext", "6"]
+    CURV = 0.01  # 1/A: a radius of 100 A
+
+    def data(self, sign, curvature=True):
+        folder = tempfile.mkdtemp(prefix="insane_curved_")
+        TMP_DIRS.append(folder)
+        data = write_deformation(folder, 0.0)
+        # raised by 6 A and thinned by a third in a patch centred 40 A along the sphere, towards +x
+        lin = np.linspace(-80, 80, 54)
+        gx, gy = np.meshgrid(lin, lin, indexing="ij")
+        bump = np.exp(-((gx - 40) ** 2 + gy ** 2) / (2 * 12.0 ** 2))
+        np.savez(os.path.join(folder, "Membrane_pos.npz"), np.stack([6 * bump, 30 - 10 * bump], axis=-1))
+        for name in ("Xlin", "Ylin"):
+            np.savez(os.path.join(folder, name + ".npz"), lin)
+        if curvature:
+            np.savez(os.path.join(folder, "Curvature.npz"), sign * self.CURV)
+        return data
+
+    def heights(self, gro, sign):
+        """Distance along the sphere towards +x and across, and height along its normal (A), of each phosphate."""
+        with open(gro) as f:
+            lines = f.read().split("\n")
+        n = int(lines[1])
+        rows = [r for r in lines[2:2 + n] if r[10:15].strip() == "PO4"]
+        xyz = 10 * np.array([[float(r[20:28]), float(r[28:36]), float(r[36:44])] for r in rows])
+        xyz[:, :2] -= 5 * np.array([float(v) for v in lines[2 + n].split()[:2]])
+        # the system is recentred in z: the sphere's centre is where both leaflets away from the patch are concentric
+        r = np.hypot(xyz[:, 0], xyz[:, 1])
+        away = (r < 45) & (xyz[:, 0] < 0)
+        def spread(z0):
+            rho = np.sort(np.hypot(r[away], xyz[away, 2] - z0))
+            cut = np.argmax(np.diff(rho)) + 1
+            return rho[:cut].std() + rho[cut:].std(), (rho[:cut].mean() + rho[cut:].mean()) / 2
+        z0 = min(np.arange(-60, 260, 0.5) if sign < 0 else np.arange(-160, 160, 0.5),
+                 key=lambda z: spread(z)[0] + (0 if abs(spread(z)[1] - 100) < 8 else 1e3))
+        theta = np.arctan2(r, sign * (xyz[:, 2] - z0))
+        rho = np.hypot(r, xyz[:, 2] - z0)
+        return 100 * theta * xyz[:, 0] / r, 100 * theta * xyz[:, 1] / r, sign * (rho - spread(z0)[1])
+
+    def test_patch_is_raised_and_thinned_along_the_normal(self):
+        for sign in (1, -1):
+            log, counts, gro = build(self.ARGS + ["-def", self.data(sign)], ions=False)
+            self.assertIn("Curvature from MemPrOD's data", log)
+            u, v, h = self.heights(gro, sign)
+            patch = np.hypot(u - 40, v) < 8
+            away = np.hypot(u + 30, v) < 15
+            layers = lambda at: (h[at & (h > h[at].mean())].mean(), h[at & (h < h[at].mean())].mean())
+            (up, lo), (up0, lo0) = layers(patch), layers(away)
+            self.assertAlmostEqual((up + lo) / 2 - (up0 + lo0) / 2, 5.0, delta=1.5, msg="sign %d" % sign)
+            self.assertAlmostEqual((up - lo) / (up0 - lo0), 0.72, delta=0.08, msg="sign %d" % sign)
+
+    def test_curvatures_that_disagree_are_refused(self):
+        for data, curv in ((self.data(1), "0.1,0.1,-1"), (self.data(1), "0.05,0.1,1"), (self.data(1, False), "0.1,0.1,1")):
+            with self.assertRaises(AssertionError):
+                build(self.ARGS + ["-def", data, "-curv", curv], ions=False)
+
+
 class TestDeformationThinning(unittest.TestCase):
     def test_thinned_leaflets_do_not_interpenetrate(self):
         # MemPrOD thins the membrane near a protein by moving each leaflet's reference plane towards the midplane.
