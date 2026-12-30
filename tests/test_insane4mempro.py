@@ -228,12 +228,15 @@ class TestDeformationCurved(unittest.TestCase):
             log, counts, gro = build(self.ARGS + ["-def", self.data(sign)], ions=False)
             self.assertIn("Curvature from MemPrOD's data", log)
             u, v, h = self.heights(gro, sign)
-            patch = np.hypot(u - 40, v) < 8
-            away = np.hypot(u + 30, v) < 15
-            layers = lambda at: (h[at & (h > h[at].mean())].mean(), h[at & (h < h[at].mean())].mean())
-            (up, lo), (up0, lo0) = layers(patch), layers(away)
-            self.assertAlmostEqual((up + lo) / 2 - (up0 + lo0) / 2, 5.0, delta=1.5, msg="sign %d" % sign)
-            self.assertAlmostEqual((up - lo) / (up0 - lo0), 0.72, delta=0.08, msg="sign %d" % sign)
+            # Every phosphate within 70 A is fitted at once: +/- half the thickness, the height of the patch and its
+            # thinning, both following the bump. (The few lipids at its centre, 5 to 8 of them, differ too much from one
+            # build to the next: raised by 4.7 to 6.5 A in 20 builds, where the fit gave 5.6 to 6.6)
+            bump = np.exp(-((u - 40) ** 2 + v ** 2) / (2 * 12.0 ** 2))
+            side = np.where(h > 6 * bump, 1, -1)
+            near = np.hypot(u, v) < 70
+            half, raised, thinned, _ = np.linalg.lstsq(np.c_[side, bump, side * bump, np.ones(len(h))][near], h[near], rcond=None)[0]
+            self.assertAlmostEqual(raised, 6.0, delta=1.2, msg="sign %d" % sign)
+            self.assertAlmostEqual(thinned / half, -1 / 3, delta=0.08, msg="sign %d" % sign)
 
     def test_curvatures_that_disagree_are_refused(self):
         for data, curv in ((self.data(1), "0.1,0.1,-1"), (self.data(1), "0.05,0.1,1"), (self.data(1, False), "0.1,0.1,1")):
@@ -300,7 +303,7 @@ class TestPeptidoglycan(unittest.TestCase):
         # and the system is still neutral
         tmp = tempfile.mkdtemp(prefix="insane_pgx_")
         TMP_DIRS.append(tmp)
-        out = subprocess.run([sys.executable, INSANE, "-x", "10", "-y", "10", "-z", "25", "-ps", "7", "-l", "POPE",
+        out = subprocess.run([sys.executable, INSANE, "-x", "14", "-y", "14", "-z", "25", "-ps", "7", "-l", "POPE",
                               "-pgl", "2", "-pgl_z", "0", "-per33", "1", "-sol", "W", "-posi_c1", "NA", "-negi_c1", "CL", "-o", "sys.gro", "-p", "topol.top",
                               "-o_f", "./"], cwd=tmp, capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stdout[-2000:] + out.stderr[-2000:])
@@ -331,6 +334,7 @@ class TestPeptidoglycan(unittest.TestCase):
             ends += [a, b]
         self.assertEqual(len(ends), len(set(ends)))
         self.assertLess(len(glycosidic), len({a[0] for a in atoms if a[1] in ("NAG", "NAM")}) + 1)
+        # 23 to 34 in 8 builds (a 10 nm sheet had 4 to 11, and sometimes only one of the two kinds)
         self.assertGreater(len(links), 5)
         self.assertTrue(all(d in ("UPEP:B8", "UUPEP:B5") and acc == "B7" for d, acc, *_ in links), links)
         # -per33 1 still leaves some 3-4 links (8 of 8 builds had both kinds)

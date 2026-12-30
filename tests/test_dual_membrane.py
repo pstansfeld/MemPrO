@@ -119,5 +119,18 @@ class TestAcrABTolC(DualMembraneChecks, unittest.TestCase):
     BELOW = 150
 
 
+@SLOW
+class TestTocTic(DualMembraneChecks, unittest.TestCase):
+    # Lopsided: from a grid of directions alone (-seg off) it came out outside both membranes, or with the barrel in the
+    # inner one. Its stroma and intermembrane parts are spread on both sides, so test_cytoplasm_below does not apply
+    CG = os.path.join(ROOT, "tests", "data", "TOC-TIC", "7XZI-cg.pdb.gz")
+    SEPARATION = 132
+    BELOW = 0
+    test_cytoplasm_below = None
+
+    def test_starts_from_the_segments(self):
+        self.assertIn("Start added from the transmembrane segments", self.log)
+
+
 if __name__ == "__main__":
     unittest.main()

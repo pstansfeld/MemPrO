@@ -19,11 +19,11 @@ import shlex
 import sys
 from collections import defaultdict
 try:
-	from mempro import structure_io, uniprot_side
+	from mempro import structure_io, uniprot_side, two_membranes
 except ImportError:
 	#Run as a script from a clone
 	sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
-	import structure_io, uniprot_side
+	import structure_io, uniprot_side, two_membranes
 
 PATH_TO_INSANE = os.environ.get("PATH_TO_INSANE", "")
 
@@ -2316,11 +2316,13 @@ class MemBrain:
 		flipped_data = flipped_data.at[5:7].set(xycrot_p[:2])
 		flipped_data = flipped_data.at[7].set(-flipped_data[7])
 		flipped_data = flipped_data.at[1].set(-flipped_data[1])
-		def is_double():
-			return self.calc_pot_jit(flipped_data[:num],self.mem_structure_om,self.mem_structure_im,1)
-		def is_not_double():
-			return self.calc_pot_jit(flipped_data[:num],self.mem_structure_im,self.mem_structure_om,1)
-		final_flipped = jax.lax.cond(self.dbmem,is_double,is_not_double)
+		#With -dm a fit stays the way up it started: the starts cover both. (The protein was turned over and the two membranes
+		#swapped, which is the same arrangement upside down, so rounding decided, and a barrel already in the outer membrane
+		#could end up in the inner one. Nor can the potential be asked: a pump's helices and barrel fit 24 and 28 A alike)
+		if self.dbmem:
+			final_flipped = jnp.inf
+		else:
+			final_flipped = self.calc_pot_jit(flipped_data[:num],self.mem_structure_im,self.mem_structure_om,1)
 		def flip(final_data):
 			return flipped_data
 		def no_flip(final_data):
@@ -2394,7 +2396,8 @@ class MemBrain:
 		return pos_grid
 
 	#A function that minimises on a set of different starting positions. This is important as there can be local minima
-	def minimise_on_grid(self,grid_size,start_z,zdist,angs,max_iter):
+	#placed: for each of the first starts, the depth and half the separation of the membranes (-dm, segment_starts)
+	def minimise_on_grid(self,grid_size,start_z,zdist,angs,max_iter,placed=()):
 		lean = self.lean()
 		
 		#One configuration per CPU device per batch, or every configuration in a single batch on GPU
@@ -2402,6 +2405,8 @@ class MemBrain:
 		no_runs = int(np.ceil(grid_size/batch_size))
 		
 		pos_grid = lean.start_configurations(grid_size,jnp.asarray(start_z),jnp.asarray(zdist,dtype=jnp.asarray(angs).dtype),jnp.asarray(angs))
+		if len(placed) > 0:
+			pos_grid = pos_grid.at[:len(placed),:2].set(jnp.asarray(np.asarray(placed)[:,::-1],dtype=pos_grid.dtype))
 		self.start_grid = pos_grid.copy()
 		no_grid = pos_grid.shape[0]
 		pos_grid =jnp.pad(pos_grid,((0,no_runs*batch_size - no_grid),(0,0)),mode="edge")
@@ -3060,6 +3065,30 @@ class MemBrain:
 		return diss,pot_graph[in_depth_ind]
 		
 	#A function that runs the above on all minima
+	#-dm: poses with transmembrane segments in both membranes come first, unless that costs over MOST in potential. One
+	#membrane can also end up empty, a pose for -dm in name only, which a complex solved in part can score as well in: TOC-TIC
+	#7XZI has a potential of -14 in both membranes and -8 in neither. Of those, one with its barrels in the outer membrane
+	#(+z) and not in the inner one comes first, as the potential hardly tells the two membranes apart. helices, rings: the
+	#middles of the protein's hydrophobic helices and of its barrels, in the frame of all_poses
+	def put_both_membranes_first(self,helices,rings):
+		mins = np.array(self.minima)
+		n = mins.shape[0]//5
+		pots = mins[2*n:3*n,0]
+		fits = np.zeros(n,int)
+		for i in range(n):
+			half = abs(float(mins[3*n+i,0]))
+			hold = lambda points,c: len(points) > 0 and np.any(np.abs(np.asarray(position_point_jit(mins[i][1],mins[i][2],mins[i][3],jnp.asarray(points)))[:,2]-c) < two_membranes.BELT)
+			if 2*half > two_membranes.MIN_CLEAR and all(hold(helices,c) or hold(rings,c) for c in (-half,half)):
+				fits[i] = 2 if len(helices) > 0 and hold(rings,half) and not hold(rings,-half) else 1
+		fits[pots >= pots[0]+MOST_FOR_BOTH] = 0
+		order = np.argsort(-fits,kind="stable")
+		if not fits.any():
+			print("No pose has transmembrane segments in both membranes")
+		elif order[0] != 0:
+			print("Rank %d put first: it has %s (potential %.1f, against %.1f)"%(order[0]+1,"barrels in the outer membrane and helices in the inner one" if fits.max() == 2 else "transmembrane segments in both membranes",pots[order[0]],pots[0]))
+		self.minima = jnp.asarray(np.concatenate([mins[k*n:(k+1)*n][order] for k in range(5)]))
+		self.minima_ind = self.minima_ind[order]
+
 	def approx_minima_depth_all(self,scaler,orient_dir):
 		mins = jnp.array(self.minima)
 		no_mins = (mins.shape[0]//5)
@@ -3098,10 +3127,10 @@ class MemBrain:
 			posi = posi.at[2:5].set(start_zdir)
 			posi = posi.at[5:7].set(start_xydir)
 			x_min,x_max,y_min,y_max,z_min,z_max = self.get_extent(posi)
-			#Box: the protein's extent plus padding on each side, 2 nm of lipid (x/y) and 2 nm of water (z) for a flat
-			#membrane; a curved one (-c) keeps 4 nm and 5 nm, as its edges rise and fall away from the protein.
+			#Box: the protein's extent plus padding on each side, 2 nm of lipid (x/y) and 2 nm of water (z). For a curved
+			#membrane (-c) Insane4MemPrO makes it as much larger as the membrane needs to level out and for its rise.
 			#-x/-y/-z or -box in -bd_args are used as they are, and only the dimensions not given are set here
-			pad_xy,pad_z = (40,50) if self.gcurv else (20,20)
+			pad_xy,pad_z = 20,20
 			box_str = ""
 			if(not re.search(r"(^|\s)-box(\s|$)",build_args)):
 				for dim,length in (("x",(2*pad_xy+x_max-x_min)/10.0),("y",(2*pad_xy+y_max-y_min)/10.0),("z",(2*pad_z+z_max-z_min)/10.0)):
@@ -3584,6 +3613,9 @@ WELL_GAIN = 100.0
 #A protein with a potential below this in a flat membrane is not tried in a curved one (-cs auto)
 FLAT_POTENTIAL = -15.0
 
+#-dm: how much higher the potential of a pose with segments in both membranes may be than the best of the others
+MOST_FOR_BOTH = 100.0
+
 #Rotation matrix that turns a direction onto z
 def turn_to_z(direc):
 	direc = np.asarray(direc,dtype=float)/np.linalg.norm(direc)
@@ -3722,8 +3754,13 @@ def long_axis_angs(poses,fine=96):
 	p = np.asarray(poses,dtype=float)
 	p = p-p.mean(axis=0)
 	evals,evecs = np.linalg.eigh(p.T@p)
-	axis = jnp.asarray(evecs[:,-1])
 	elongation = float(np.sqrt(evals[-1]/max(evals[-2],1e-9)))
+	angs,miss = direction_angs(evecs[:,-1:].T,fine)
+	return angs,elongation,miss[0]
+
+#Starting angles for each membrane normal (either way up, or signed: pointing from the inner membrane to the outer) in
+#the protein's frame, and how far each start is from it in degrees
+def direction_angs(normals,fine=96,signed=False):
 	phis,thetas = np.meshgrid(np.linspace(0,np.pi,fine),np.linspace(0,2*np.pi,2*fine,endpoint=False),indexing="ij")
 	grid = jnp.asarray(np.column_stack([phis.ravel(),thetas.ravel()]))
 	def normal(a):
@@ -3733,9 +3770,29 @@ def long_axis_angs(poses,fine=96):
 		#Membrane normal (z after positioning) in the protein's frame
 		n = basis[:,2]
 		return n/jnp.linalg.norm(n)
-	fit = jnp.abs(jax.vmap(normal)(grid)@axis)
-	best = int(jnp.argmax(fit))
-	return np.asarray(grid[best])[None,:],elongation,float(np.degrees(np.arccos(min(1.0,float(fit[best])))))
+	fit = np.asarray(jax.vmap(normal)(grid))@np.asarray(normals,dtype=float).T
+	fit = fit if signed else np.abs(fit)
+	best = np.argmax(fit,axis=0)
+	return np.asarray(grid)[best],np.degrees(np.arccos(np.minimum(1.0,fit[best,np.arange(len(best))])))
+
+#Starts of a -dm search from the protein's transmembrane helices and barrels (two_membranes.py): their angles, and the
+#depth and half the separation of the membranes for each, and the middles of all its segments. offset, before and after take the positions in the file to
+#those MemPrO minimises
+def segment_starts(fn,offset,before,after):
+	xyz,names = two_membranes.read_backbone(fn)
+	if len(xyz) == 0:
+		return np.zeros((0,2)),np.zeros((0,2)),[],(np.zeros((0,3)),np.zeros((0,3)))
+	centre = before.mean(axis=0)
+	u,_,vt = np.linalg.svd((before-centre).T@(after-after.mean(axis=0)))
+	rot = u@np.diag([1.0,1.0,np.sign(np.linalg.det(u@vt))])@vt
+	xyz = (xyz-offset-centre)@rot+after.mean(axis=0)
+	segments = two_membranes.middles(xyz,names)            #helices, barrels
+	found = two_membranes.starts(xyz,names)
+	if len(found) == 0:
+		return np.zeros((0,2)),np.zeros((0,2)),[],segments
+	normals = np.array([n for (n,_,_),_ in found])
+	heights = np.array([[(inner+outer)/2,(outer-inner)/2] for (_,inner,outer),_ in found])
+	return direction_angs(normals,signed=True)[0],heights,[what for _,what in found],segments
 
 #Fibonacci spiral angles, wrapped into [0, 2pi] exactly as the original while loops did (static, so done in numpy)
 def _spiral_theta(bsize):
@@ -4454,6 +4511,8 @@ def main():
 	parser.set_defaults(flip=False)
 	parser.add_argument("-la","--long_axis",choices=["on","off"],help="With -dm, turn the protein so its long axis lies along z before the search (the membranes' starting separation is estimated along z) and add a start with the membrane normals along it (Default: on; not used without -dm)")
 	parser.set_defaults(long_axis="on")
+	parser.add_argument("-seg","--segments",choices=["on","off"],help="With -dm, add starts that put the protein's own transmembrane segments in the membranes: beta-barrels in the outer and hydrophobic helices in the inner, or two belts of helices in one each. Of poses with similar potentials, one with segments in both membranes is put first (Default: on; not used without -dm)")
+	parser.set_defaults(segments="on")
 	parser.add_argument("-side","--sidedness",choices=["auto","off"],help="Which way up the protein goes: auto puts the extracellular side up (Insane4MemPrO -u) and the cytoplasmic side (the periplasm, for outer-membrane proteins) at -z (-l), from lipid anchors and beta-barrels, or positive-inside for helical proteins; off keeps MemPrO's orientation (Default: auto)")
 	parser.set_defaults(sidedness="auto")
 	parser.add_argument("-uni", "--uniprot", action="append", nargs="?", const="auto",
@@ -4468,7 +4527,7 @@ def main():
 	parser.set_defaults(insane_path=PATH_TO_INSANE or _default_insane)
 	parser.add_argument("-bd","--build_system",help = "Build a MD ready CG-system for ranks < n (Default: n=0)")
 	parser.set_defaults(build_system=0)
-	parser.add_argument("-bd_args","--build_arguments",help="Arguments to pass to insane when building system. The box is sized automatically: the extent of the protein plus 2 nm (x, y and z) on each side for a flat membrane, or 4 nm and 5 nm with -c. Give -x, -y and/or -z (nm) or -box here to set it yourself; any dimension not given is still sized automatically.")
+	parser.add_argument("-bd_args","--build_arguments",help="Arguments to pass to insane when building system. The box is sized automatically: the extent of the protein plus 2 nm (x, y and z) on each side, and with -c as much more as the curved membrane needs to level out and for its rise. Give -x, -y and/or -z (nm) or -box here to set it yourself; any dimension not given is still sized automatically.")
 	parser.set_defaults(build_arguments="")
 	parser.add_argument("-sl","--streamlined",action="store_true",help="Write only the best orientation, as one file of coordinates: oriented.pdb in the output directory (the protein and the dummy membrane, with the membrane thickness and the other information of rank 1 as REMARK lines). No ranks, graphs or topology (-topo n adds Topology/); with -bd the system of the best orientation is built in CG_System/")
 	parser.add_argument("-topo","--topology",help="Write the topology (arrow diagram of each chain, transmembrane helices and strands) for ranks < n; atomistic input only (Default: n=1)")
@@ -4811,7 +4870,8 @@ def run(args,argv):
 	PDB_helper_test = PDB_helper(fn,args.use_weights,build_system,ranges,False,False)
 
 	#Loading PDB
-	_ = PDB_helper_test.load_pdb()
+	file_offset = np.asarray(PDB_helper_test.load_pdb(),dtype=float)
+	loaded = np.asarray(PDB_helper_test.all_poses,dtype=float)
 
 	#Getting surface
 	print("Getting surface residues...")
@@ -4873,6 +4933,15 @@ def run(args,argv):
 		angs = jnp.concatenate([jnp.asarray(la_angs,dtype=angs.dtype),angs])
 		grid_size += 1
 		print("Long-axis start added (long axis %.1f times the next; normal within %.1f degrees of it)"%(elongation,miss))
+	#-dm: starts with the protein's own transmembrane segments in the two membranes (unless -seg off)
+	placed,segments = (),()
+	if(args.dual_membrane and args.segments == "on" and not args.symmetry):
+		seg_angs,placed,what,segments = segment_starts(fn,file_offset,loaded,np.asarray(PDB_helper_test.all_poses,dtype=float))
+		if(len(what) > 0):
+			angs = jnp.concatenate([jnp.asarray(seg_angs,dtype=angs.dtype),angs])
+			grid_size += len(what)
+			for w,(_,half) in zip(what,placed):
+				print("Start added from the transmembrane segments: membranes %.0f A apart, normal %s"%(2*half,w))
 
 	#Getting a starting insertion depth
 	print("Getting initial insertion depth...")
@@ -4887,12 +4956,14 @@ def run(args,argv):
 	print("Starting minimisation...")
 
 	#Minimising on the grid
-	Mem_test.minimise_on_grid(grid_size,start_z,zdist,angs,iters)
+	Mem_test.minimise_on_grid(grid_size,start_z,zdist,angs,iters,placed)
 	print("Done")
 	print("Collecting minima information...")
 
 	#Collating minima information
 	cols,pot_grid = Mem_test.collect_minima_info(grid_size)
+	if(sum(map(len,segments)) > 1 and ranker != "h"):
+		Mem_test.put_both_membranes_first(*segments)
 	print("Done")
 
 	if(args.curvature and not args.peripheral):

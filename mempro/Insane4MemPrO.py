@@ -4237,10 +4237,13 @@ if(add_pore):
 prot_dirs = []
 prot_rings = []
 
-#The box for -curv_xy, which has to hold the whole of the membrane's rise with water above and below
-def fit_box():
+#The box for -curv_xy, which has to hold the whole of the membrane's rise, and the protein (its lowest and highest bead),
+#with 2 nm of water above and below. The system is centred in z later, so what counts is how tall it is
+def fit_box(protein=()):
 	pbcSetX[0],pbcSetY[1] = (float(b) for b in curved_membrane.box)
-	pbcSetZ[2] = max(pbcSetZ[2],2*float(np.abs(curved_membrane.z).max())+10)
+	leaflet = 2.5
+	heights = [float(curved_membrane.z.min())-leaflet,float(curved_membrane.z.max())+leaflet]+list(protein)
+	pbcSetZ[2] = max(pbcSetZ[2],max(heights)-min(heights)+4)
 	print("Curved membrane: "+curved_membrane.describe())
 
 
@@ -4400,7 +4403,8 @@ if(using_temp or tm):
 				exit(1)
 			beads = np.array(tm[0].coord,dtype=float)
 			curved_membrane = curved_shape.CurvedMembrane(*curv_xy,beads-np.append(beads[:,:2].mean(axis=0),0),(pbcSetX[0],pbcSetY[1]))
-			fit_box()
+			rise = float(options["-dm"].value or 0)-(beads[:,2].mean() if options["-center"].value else 0)
+			fit_box((beads[:,2].min()+rise,beads[:,2].max()+rise))
 		
 			
 		pbcx = pbcSetX and pbcSetX[0]
