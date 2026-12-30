@@ -137,6 +137,23 @@ class TestSymmetryAxis(unittest.TestCase):
             np.linalg.norm(helper.poses[:, None] - helper.poses[None, :], axis=2), before,
         )
 
+    def test_symmetry_of_a_part_is_told_from_that_of_the_whole(self):
+        ring = self.write_cyclic_assembly(8)
+        self.addCleanup(os.remove, ring)
+        axis, order, rmsd, shared = detect_symmetry_axis(ring, whole=True)
+        self.assertEqual((order, shared), (8, 1.0))
+        # the ring beside a much larger chain that it is not related to, as a c-ring in an ATP synthase
+        with open(ring) as f:
+            lines = f.read().splitlines()
+        rng = np.random.default_rng(3)
+        for resid, point in enumerate(rng.normal(size=(900, 3))*20+[60, 0, 0], 1):
+            lines.append("ATOM  %5d  CA  %3s %1s%4d    %8.3f%8.3f%8.3f  1.00 20.00           C"%(resid, "TRP", "Z", resid, *point))
+        with open(ring, "w") as f:
+            f.write("\n".join(lines)+"\n")
+        axis, order, rmsd, shared = detect_symmetry_axis(ring, whole=True)
+        self.assertEqual(order, 8)
+        self.assertLess(shared, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1609,10 +1609,15 @@ class MemBrain:
 			return {"kind":kind,"pot":pot,"fit":np.concatenate([np.zeros(3),fit[3:]]),"rot":turn,"well":well}
 		
 		def best(kind,starts,number):
-			found = []
-			for w in starts[:number]:
-				found.append(fitted([0,0,0,w[4],w[3],w[3]],rots[w[2]],kind))
-			return sorted(found,key=lambda s: -value(s["well"][2],s["pot"]))
+			#Always from the poses with the symmetry axis along the normal too
+			starts = starts[:number]+([w for w in starts[number:] if w[2] == 0][:2] if axis is not None else [])
+			found = sorted([fitted([0,0,0,w[4],w[3],w[3]],rots[w[2]],kind) for w in starts],key=lambda s: -value(s["well"][2],s["pot"]))
+			if(axis is None):
+				return found
+			#A symmetric protein sits with its axis along the normal or, for a twofold, in the membrane: other poses only count
+			#if none of these is in the membrane
+			right = [keeps(s) and s["well"][2] > 0 and spans(s["fit"],s["rot"]) for s in found]
+			return [s for s,r in zip(found,right) if r]+[s for s,r in zip(found,right) if not r]
 		score = lambda s: 0.8*s["well"][2]-s["pot"]
 		off = None
 		if(axis is not None):
@@ -1647,7 +1652,7 @@ class MemBrain:
 		
 			#A flat membrane in the sphere's own pose too, as its best pose elsewhere may be another way round
 			here = fitted(sphere["fit"]*np.array([1,1,1,1,0,0]),sphere["rot"],"flat")
-			flat = max(flats+[here],key=lambda s: value(s["well"][2],s["pot"]))
+			flat = max([flats[0],here],key=lambda s: value(s["well"][2],s["pot"])) if len(flats) != 0 else here
 		
 			if(axis is not None):
 				if(keeps(sphere) and not keeps(flat) and score(sphere) > score(flat)):
@@ -1672,7 +1677,9 @@ class MemBrain:
 					two["rot"] = np.array([[0.0,1.0,0.0],[-1.0,0.0,0.0],[0.0,0.0,1.0]])@two["rot"]
 					two["fit"][4:] = two["fit"][4:][::-1]
 		
-		better = lambda a,b: score(a)-score(b) > max(SHAPE_MARGIN,SHAPE_FRACTION*b["well"][2])
+		#Both have to improve: the well of a protein with a large soluble domain deepens in any small sphere, as the domain
+		#would have to cross the membrane to leave. A fit that ends at the tightest curvature allowed is not one
+		better = lambda a,b: score(a)-score(b) > SHAPE_MARGIN and b["pot"]-a["pot"] > POTENTIAL_MARGIN and np.max(np.abs(a["fit"][4:])) < 98*MAX_CURVATURE
 		if(settled):
 			chosen = flat
 		elif(shape == "sphere"):
@@ -3561,11 +3568,14 @@ def _position_point(in_depth,ang1,ang2,poses):
 #The tightest curvature a membrane is fitted with, a radius of 57 A: MemPrOD needs over 55 A
 MAX_CURVATURE = 0.0175
 #How much better a more curved shape has to score (0.8 of the well's depth less the potential, which is how MemPrO's
-#re-ranking weighs the two): the larger of these, the second being a fraction of the simpler shape's well. Proteins that
+#re-ranking weighs the two). Proteins that
 #are in flat membranes gain up to about 50, or a fifth of the well, from curvature that MemPrOD's deformations also give
 #(OmpF, TMEM16, CLC); an ATP synthase dimer or Piezo gains 200 to 1000
 SHAPE_MARGIN = 75.0
-SHAPE_FRACTION = 0.25
+#and the potential alone by over this
+POTENTIAL_MARGIN = 50.0
+#A symmetry axis counts for the membrane's shape and the protein's tilt if it relates over this fraction of the protein
+SHARED_SYMMETRY = 0.5
 #A protein with a potential below this in a flat membrane is not tried in a curved one (-cs auto)
 FLAT_POTENTIAL = -15.0
 
@@ -4249,7 +4259,9 @@ def write_streamlined(work_dir,out_dir):
 	shutil.rmtree(work_dir)
 	print("Best orientation written to "+out_dir+"oriented.pdb")
 
-def detect_symmetry_axis(path):
+#With whole, the axis that most of the protein shares, found from every group of alike chains (a c-ring's own axis is not
+#that of the ATP synthase), and also the fraction of the residues it relates
+def detect_symmetry_axis(path,whole=False):
 	from difflib import SequenceMatcher
 	from itertools import combinations
 
@@ -4321,6 +4333,10 @@ def detect_symmetry_axis(path):
 					stack.append(other)
 		components.append(component)
 
+	if whole:
+		from scipy.spatial import cKDTree
+		every = np.array([point for entry in chains.values() for _,point in max(entry.values(),key=len).values()])
+	found = []
 	for component in sorted(components,key=len,reverse=True):
 		if len(component) < 2:
 			continue
@@ -4367,9 +4383,22 @@ def detect_symmetry_axis(path):
 			continue
 		if axis[np.argmax(np.abs(axis))] < 0:
 			axis = -axis
-		return axis,order,float(np.average([fits[pair][2] for pair in fits
+		rmsd = float(np.average([fits[pair][2] for pair in fits
 			if pair[0] in component and pair[1] in component]))
+		if not whole:
+			return axis,order,rmsd
+		#The part of the whole that one step about the axis brings onto itself, whichever chains it is in
+		a,b,*_ = min(rotations,key=lambda r: (round(abs(r[2]-360.0/order)/5),fits[r[0],r[1]][2]))
+		rot,trans,_ = fits[a,b]
+		onto = [np.mean(cKDTree(every).query(moved)[0] < 1.5) for moved in (every@rot+trans,(every-trans)@rot.T)]
+		found.append((axis,order,rmsd,sum(len(points[chain]) for chain in component),float(max(onto))))
 
+	if found:
+		#Groups of different chains that share an axis (the alpha and beta subunits of a dimer) count together
+		shared = lambda f: sum(g[3] for g in found if g[1] == f[1] and abs(np.dot(f[0],g[0])) > np.cos(np.radians(10)))
+		part = lambda f: max(shared(f)/len(every),f[4])
+		best = max(found,key=part)
+		return best[0],best[1],best[2],part(best)
 	if fits:
 		raise ValueError("matching chains were found, but their rotations do not support a consistent cyclic symmetry axis")
 	raise ValueError("no sufficiently similar multi-chain assembly was found for symmetry detection")
@@ -4791,8 +4820,11 @@ def run(args,argv):
 	shape_axis,shape_order = None,None
 	if(args.curvature):
 		try:
-			shape_axis,shape_order,shape_rmsd = detect_symmetry_axis(fn)
-			print("C%d symmetry (mean chain-fit RMSD %.2f A)"%(shape_order,shape_rmsd))
+			shape_axis,shape_order,shape_rmsd,shared = detect_symmetry_axis(fn,whole=True)
+			print("C%d symmetry of %.0f%% of the protein (mean chain-fit RMSD %.2f A)"%(shape_order,100*shared,shape_rmsd))
+			if(shared < SHARED_SYMMETRY):
+				print("This is the symmetry of a part of the protein only, so it is not used for the membrane's shape")
+				shape_axis,shape_order = None,None
 		except ValueError as err:
 			print("No symmetry axis for the membrane's shape: "+str(err))
 		before = np.asarray(PDB_helper_test.all_poses,dtype=float)
