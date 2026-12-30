@@ -1679,7 +1679,7 @@ class MemBrain:
 		
 		#Both have to improve: the well of a protein with a large soluble domain deepens in any small sphere, as the domain
 		#would have to cross the membrane to leave. A fit that ends at the tightest curvature allowed is not one
-		better = lambda a,b: score(a)-score(b) > SHAPE_MARGIN and b["pot"]-a["pot"] > POTENTIAL_MARGIN and np.max(np.abs(a["fit"][4:])) < 98*MAX_CURVATURE
+		better = lambda a,b: b["pot"]-a["pot"]+np.clip(0.8*(a["well"][2]-b["well"][2]),-WELL_GAIN,WELL_GAIN) > SHAPE_MARGIN and b["pot"]-a["pot"] > POTENTIAL_MARGIN and np.max(np.abs(a["fit"][4:])) < 98*MAX_CURVATURE
 		if(settled):
 			chosen = flat
 		elif(shape == "sphere"):
@@ -3579,6 +3579,8 @@ SHARED_SYMMETRY = 0.5
 #A well deeper than this says no more about a pose: a large soluble domain deepens it to over 1000 wherever the membrane
 #would have to pass over it, which would hide poses with a much lower potential
 DEEP_WELL = 300.0
+#and between two shapes, a deeper well counts for at most this
+WELL_GAIN = 100.0
 #A protein with a potential below this in a flat membrane is not tried in a curved one (-cs auto)
 FLAT_POTENTIAL = -15.0
 
