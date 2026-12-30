@@ -19,8 +19,9 @@ from scipy.spatial import ConvexHull, cKDTree
 # How far beyond the protein the fitted patch is kept, and how steep it may get (degrees from level)
 PATCH_MARGIN = 1.0
 MAX_SLOPE = 65.0
-# Room around the patch for the membrane to level out in
-RELAX_ROOM = 7.0
+# Room around the patch for the membrane to level out in. With 4 nm the free membrane bends no more than the patch does
+# (21JT, radius 11 nm: mean curvature 0.18 against 0.18 /nm for 95% of it; 0.11 with 7 nm), and the system is a third smaller
+RELAX_ROOM = 4.0
 # sqrt(bending modulus/tension): bends die away over this length
 RELAX_LENGTH = 6.0
 

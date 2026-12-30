@@ -81,6 +81,14 @@ class TestLeastBending(unittest.TestCase):
                 step = np.abs(np.roll(m.z, -1, axis) - m.z).max()
                 self.assertLess(step, 1.2 * m.d[axis] * np.tan(np.radians(curved_shape.MAX_SLOPE)))
 
+    def test_the_free_membrane_bends_no_more_than_the_patch(self):
+        # a protein 16 nm across in a membrane of radius 11 nm, as 21JT, an ATP synthase dimer
+        ang = np.linspace(0, 2 * np.pi, 60)
+        ring = np.stack((8 * np.cos(ang), 8 * np.sin(ang), 0 * ang), axis=1)
+        m = CurvedMembrane(0.09, 0.09, protein=roll(ring, 0.09, 0.09), quiet=True)
+        self.assertLess(max(m.box), 26)
+        self.assertLess(np.percentile(abs(m.mean[~m.patch]), 95), 1.15 * 0.09)
+
 
 class TestBuild(unittest.TestCase):
     def build(self, *args):
@@ -110,6 +118,17 @@ class TestBuild(unittest.TestCase):
             h = scatter(min(np.arange(0, 16, 0.05), key=lambda z: scatter(z)[1]))[0]
             self.assertAlmostEqual(np.median(h[h > 0]) - np.median(h[h < 0]), 3.29, delta=0.15, msg=pair)
             self.assertLess(abs(h).std(), 0.25, msg=pair)
+
+    def test_the_box_is_as_tall_as_the_membrane_needs(self):
+        out, gro = self.build("-curv_xy", "0.1,0.1", "-z", "1")
+        self.assertEqual(out.returncode, 0, out.stdout[-2000:] + out.stderr[-2000:])
+        with open(gro) as f:
+            lines = f.read().split("\n")
+        n = int(lines[1])
+        z = [float(r[36:44]) for r in lines[2:2 + n] if r[5:10].strip() == "POPC"]
+        height = float(lines[2 + n].split()[2])
+        self.assertGreater(height - (max(z) - min(z)), 3)
+        self.assertLess(height - (max(z) - min(z)), 6)
 
     def test_one_way_of_giving_the_curvature(self):
         for args in (("-curv_xy", "0.1,0.1", "-curv", "0.1,0.1,1"), ("-curv_xy", "0.1")):
