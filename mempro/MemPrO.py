@@ -850,17 +850,23 @@ class PDB_helper:
 	#surface beads, lies along z. -dm estimates the membranes' starting separation and depth along z before
 	#minimising, so a complex spanning the periplasm must lie roughly along z for any start to begin near the right
 	#separation (MacAB-TolC along z oriented, the same complex lying at 46 degrees to z did not)
-	def align_long_axis(self):
+	#normals: the membrane normals its transmembrane segments give, if any. Where the long axis is over AXIS_MISS degrees
+	#from all of them, the first is put along z instead: two gap junction channels side by side (38KI) are as wide as they
+	#are tall, and were laid on their side. Returns the angle turned through, and whether the segments were used
+	def align_long_axis(self,normals=()):
 		p = np.asarray(self.surface_poses,dtype=float)
 		p = p-p.mean(axis=0)
 		evals,evecs = np.linalg.eigh(p.T@p)
 		axis = evecs[:,-1]
+		by_segments = len(normals) > 0 and np.max(np.abs(np.asarray(normals)@axis)) < np.cos(np.radians(AXIS_MISS))
+		if by_segments:
+			axis = np.asarray(normals[0],dtype=float)
 		if axis[2] < 0:
 			axis = -axis
 		v = np.cross(axis,[0.0,0.0,1.0])
 		s,c = np.linalg.norm(v),float(axis[2])
 		if s < 1e-12:
-			return 0.0
+			return 0.0,by_segments
 		vx = np.array([[0,-v[2],v[1]],[v[2],0,-v[0]],[-v[1],v[0],0]])
 		rot = np.asarray(np.eye(3)+vx+vx@vx*((1-c)/s**2),dtype=np.asarray(self.surface_poses).dtype)
 		turn = lambda x: jnp.asarray(np.einsum("...j,ij->...i",np.asarray(x),rot))
@@ -870,7 +876,7 @@ class PDB_helper:
 		self.spheres = turn(self.spheres)
 		if np.ndim(self.normals) >= 1 and np.shape(self.normals)[-1] == 3:
 			self.normals = turn(self.normals)
-		return float(np.degrees(np.arccos(min(1.0,c))))
+		return float(np.degrees(np.arccos(min(1.0,c)))),by_segments
 
 	def align_symmetry_axis(self,axis):
 		axis = np.asarray(axis,dtype=float)
@@ -3615,6 +3621,8 @@ FLAT_POTENTIAL = -15.0
 
 #-dm: how much higher the potential of a pose with segments in both membranes may be than the best of the others
 MOST_FOR_BOTH = 100.0
+#-dm: degrees between the protein's long axis and its transmembrane segments, over which the segments decide what is along z
+AXIS_MISS = 45.0
 
 #Rotation matrix that turns a direction onto z
 def turn_to_z(direc):
@@ -3775,24 +3783,31 @@ def direction_angs(normals,fine=96,signed=False):
 	best = np.argmax(fit,axis=0)
 	return np.asarray(grid)[best],np.degrees(np.arccos(np.minimum(1.0,fit[best,np.arange(len(best))])))
 
+#The file's backbone, taken from its own positions (before, less offset) to those MemPrO holds (after)
+def backbone_in_frame(fn,offset,before,after):
+	xyz,names = two_membranes.read_backbone(fn)
+	if len(xyz) == 0:
+		return xyz,names
+	centre = before.mean(axis=0)
+	u,_,vt = np.linalg.svd((before-centre).T@(after-after.mean(axis=0)))
+	rot = u@np.diag([1.0,1.0,np.sign(np.linalg.det(u@vt))])@vt
+	return (xyz-offset-centre)@rot+after.mean(axis=0),names
+
 #Starts of a -dm search from the protein's transmembrane helices and barrels (two_membranes.py): their angles, and the
 #depth and half the separation of the membranes for each, and the middles of all its segments. offset, before and after take the positions in the file to
 #those MemPrO minimises
 def segment_starts(fn,offset,before,after):
-	xyz,names = two_membranes.read_backbone(fn)
+	xyz,names = backbone_in_frame(fn,offset,before,after)
 	if len(xyz) == 0:
-		return np.zeros((0,2)),np.zeros((0,2)),[],(np.zeros((0,3)),np.zeros((0,3)))
-	centre = before.mean(axis=0)
-	u,_,vt = np.linalg.svd((before-centre).T@(after-after.mean(axis=0)))
-	rot = u@np.diag([1.0,1.0,np.sign(np.linalg.det(u@vt))])@vt
-	xyz = (xyz-offset-centre)@rot+after.mean(axis=0)
+		return np.zeros((0,2)),np.zeros((0,2)),[],(np.zeros((0,3)),np.zeros((0,3))),[]
 	segments = two_membranes.middles(xyz,names)            #helices, barrels
 	found = two_membranes.starts(xyz,names)
 	if len(found) == 0:
-		return np.zeros((0,2)),np.zeros((0,2)),[],segments
+		return np.zeros((0,2)),np.zeros((0,2)),[],segments,[]
 	normals = np.array([n for (n,_,_),_ in found])
-	heights = np.array([[(inner+outer)/2,(outer-inner)/2] for (_,inner,outer),_ in found])
-	return direction_angs(normals,signed=True)[0],heights,[what for _,what in found],segments
+	#The separation MemPrO minimises is measured along the protein's z, and shrinks by the cosine of the normal's angle to it
+	heights = np.array([[(inner+outer)/2,(outer-inner)/2/max(abs(n[2]),0.2)] for (n,inner,outer),_ in found])
+	return direction_angs(normals,signed=True)[0],heights,[what for _,what in found],segments,np.maximum(np.abs(normals[:,2]),0.2)
 
 #Fibonacci spiral angles, wrapped into [0, 2pi] exactly as the original while loops did (static, so done in numpy)
 def _spiral_theta(bsize):
@@ -4913,7 +4928,11 @@ def run(args,argv):
 	#We extract the data from the PDB helper class and pass it to the main orientation class
 	#-dm: the long axis along z first (unless -la off), as the starting separation is estimated along z
 	if(args.dual_membrane and args.long_axis == "on" and not args.symmetry):
-		print("Long axis turned onto z for the double-membrane search (it was %.1f degrees from z)"%PDB_helper_test.align_long_axis())
+		along = []
+		if(args.segments == "on"):
+			along = [n for (n,_,_),_ in two_membranes.starts(*backbone_in_frame(fn,file_offset,loaded,np.asarray(PDB_helper_test.all_poses,dtype=float)))]
+		turned,by_segments = PDB_helper_test.align_long_axis(along)
+		print("%s turned onto z for the double-membrane search (it was %.1f degrees from z)"%("Transmembrane segments" if by_segments else "Long axis",turned))
 	data = PDB_helper_test.get_data()
 	if(shape_axis is not None):
 		after = np.asarray(PDB_helper_test.all_poses,dtype=float)
@@ -4936,12 +4955,12 @@ def run(args,argv):
 	#-dm: starts with the protein's own transmembrane segments in the two membranes (unless -seg off)
 	placed,segments = (),()
 	if(args.dual_membrane and args.segments == "on" and not args.symmetry):
-		seg_angs,placed,what,segments = segment_starts(fn,file_offset,loaded,np.asarray(PDB_helper_test.all_poses,dtype=float))
+		seg_angs,placed,what,segments,upright = segment_starts(fn,file_offset,loaded,np.asarray(PDB_helper_test.all_poses,dtype=float))
 		if(len(what) > 0):
 			angs = jnp.concatenate([jnp.asarray(seg_angs,dtype=angs.dtype),angs])
 			grid_size += len(what)
-			for w,(_,half) in zip(what,placed):
-				print("Start added from the transmembrane segments: membranes %.0f A apart, normal %s"%(2*half,w))
+			for w,(_,half),cos in zip(what,placed,upright):
+				print("Start added from the transmembrane segments: membranes %.0f A apart, normal %s"%(2*half*cos,w))
 
 	#Getting a starting insertion depth
 	print("Getting initial insertion depth...")
