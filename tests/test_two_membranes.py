@@ -10,6 +10,7 @@ import gzip
 import os
 import sys
 import tempfile
+import types
 import unittest
 
 import numpy as np
@@ -97,6 +98,36 @@ class Segments(unittest.TestCase):
             self.assertGreaterEqual(two_membranes.barrels(xyz)[0][2], strands)
             gaps = [outer - inner for (_, inner, outer), _ in two_membranes.starts(xyz, names)]
             self.assertLess(min(abs(g - apart) for g in gaps), 12, (folder, gaps))
+
+
+class Frame(unittest.TestCase):
+    """What -dm puts along z before its search: the long axis, or the segments' normal where that is far from it."""
+
+    def turned(self, xyz, normals):
+        import jax.numpy as jnp
+        from mempro import MemPrO
+        p = types.SimpleNamespace(**{k: jnp.asarray(xyz) for k in ("surface_poses", "poses", "all_poses", "spheres")}, normals=0)
+        angle, used = MemPrO.PDB_helper.align_long_axis(p, normals)
+        return np.asarray(p.all_poses), used
+
+    def setUp(self):
+        sys.path.insert(0, ROOT)
+        self.points = np.random.default_rng(1).uniform(-1, 1, (4000, 3))
+
+    def test_two_channels_side_by_side(self):
+        # wider (x) than tall (z): the long axis lies in the membranes, and the segments' normal stays along z
+        box = self.points * [80, 40, 65]
+        out, used = self.turned(box, [np.array([0, 0, 1.0])])
+        self.assertTrue(used)
+        self.assertLess(np.abs(out - box).max(), 0.01)
+
+    def test_a_long_complex(self):
+        # 20 degrees from its long axis, the segments leave it as it is without them
+        box = self.points * [40, 40, 150]
+        tilted = np.array([np.sin(np.radians(20)), 0, np.cos(np.radians(20))])
+        a, used = self.turned(box, [tilted])
+        self.assertFalse(used)
+        self.assertLess(np.abs(a - self.turned(box, [])[0]).max(), 1e-6)
 
 
 if __name__ == "__main__":
